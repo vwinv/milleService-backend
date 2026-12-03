@@ -1,9 +1,18 @@
-import { Body, Controller, Post, Patch, UseGuards } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Patch,
+  Post,
+  UseGuards,
+} from "@nestjs/common";
 import { AuthService } from "./auth.service.js";
 import { RegisterDto } from "./dto/register.dto.js";
 import { LoginDto } from "./dto/login.dto.js";
 import { RefreshTokenDto } from "./dto/refresh-token.dto.js";
 import { UpdateParticulierDto } from "./dto/update-particulier.dto.js";
+import { CreateAdresseDto } from "./dto/create-adresse.dto.js";
 import { ForgotPasswordDto } from "./dto/forgot-password.dto.js";
 import { JwtAuthGuard } from "./guards/jwt-auth.guard.js";
 import {
@@ -40,6 +49,30 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   deactivate(@CurrentUser() user: CurrentUserPayload) {
     return this.authService.deactivateAccount(user.userId);
+  }
+
+  @Get("me/adresses")
+  @UseGuards(JwtAuthGuard)
+  listAdresses(@CurrentUser() user: CurrentUserPayload) {
+    return this.authService.listAdresses(user.userId);
+  }
+
+  @Post("me/adresses")
+  @UseGuards(JwtAuthGuard)
+  addAdresse(
+    @CurrentUser() user: CurrentUserPayload,
+    @Body() dto: CreateAdresseDto,
+  ) {
+    return this.authService.addAdresse(user.userId, dto);
+  }
+
+  @Patch("me/adresses/:id")
+  @UseGuards(JwtAuthGuard)
+  selectAdresse(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("id") id: string,
+  ) {
+    return this.authService.selectAdresse(user.userId, id);
   }
 
   /** Mise à jour du profil particulier du compte connecté. */

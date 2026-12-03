@@ -3,6 +3,7 @@ import {
   ConflictException,
   UnauthorizedException,
   BadRequestException,
+  NotFoundException,
   Logger,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
@@ -19,9 +20,12 @@ import type { RegisterDto } from "./dto/register.dto.js";
 import type { LoginDto } from "./dto/login.dto.js";
 import type { ForgotPasswordDto } from "./dto/forgot-password.dto.js";
 import type { UpdateParticulierDto } from "./dto/update-particulier.dto.js";
+import type { CreateAdresseDto } from "./dto/create-adresse.dto.js";
 import { GeocodingService } from "../geocoding/geocoding.service.js";
 import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
+import { PointsService } from "../points/points.service.js";
+import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
 import {
   buildPrestataireNomComplet,
   collapseDuplicateNameTokens,
@@ -37,6 +41,8 @@ export class AuthService {
     private readonly geocodingService: GeocodingService,
     private readonly abonnementsService: AbonnementsService,
     private readonly walletsService: WalletsService,
+    private readonly points: PointsService,
+    private readonly retention: RetentionNotificationsService,
   ) {}
 
   /**
@@ -75,6 +81,7 @@ export class AuthService {
           throw new ConflictException("Un compte existe déjà avec cet email");
         }
       }
+      const sponsor = await this.points.findSponsor(dto.codeParrain);
 
       const passwordHash = await bcrypt.hash(dto.password, 10);
       const role = dto.role as Role;
@@ -85,9 +92,12 @@ export class AuthService {
             "Nom et prénom requis pour un particulier",
           );
         }
-        if (!providedEmail) {
-          throw new ConflictException("Email requis pour un particulier");
-        }
+        const emailForParticulier =
+          providedEmail ??
+          (await this.buildGeneratedEmailFromPhone(
+            dto.telephone ?? "",
+            "particulier",
+          ));
         const adresseParticulier = dto.adresse?.trim();
         if (!adresseParticulier || adresseParticulier.length < 3) {
           throw new ConflictException("Adresse requise pour un particulier");
@@ -118,10 +128,11 @@ export class AuthService {
         }
         const user = await this.prisma.user.create({
           data: {
-            email: providedEmail,
+            email: emailForParticulier,
             passwordHash,
             role: Role.PARTICULIER,
             emailVerified: true,
+            codeParrainage: await this.points.generateCode(),
           },
         });
         await this.prisma.particulier.create({
@@ -135,6 +146,16 @@ export class AuthService {
             longitude: lng,
           },
         });
+        await this.attachReferral(user.id, sponsor?.id ?? null);
+        try {
+          await this.retention.onUserRegistered(user.id);
+        } catch (e) {
+          this.logger.warn(
+            `rétention welcome échouée userId=${user.id}: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          );
+        }
         const withProfile = await this.prisma.user.findUnique({
           where: { id: user.id },
           include: { particulier: true },
@@ -202,6 +223,7 @@ export class AuthService {
             email: emailForPrestataire,
             passwordHash,
             role: Role.PRESTATAIRE,
+            codeParrainage: await this.points.generateCode(),
           },
         });
         const prestataire = await this.prisma.prestataire.create({
@@ -273,6 +295,10 @@ export class AuthService {
             }
           }
         }
+        await this.attachReferral(user.id, sponsor?.id ?? null);
+        const abonnement = await this.abonnementsService.grantEssaiGratuit(
+          user.id,
+        );
         const withProfile = await this.prisma.user.findUnique({
           where: { id: user.id },
           include: { prestataire: true },
@@ -289,6 +315,7 @@ export class AuthService {
           access_token,
           refresh_token,
           user: this.sanitizeUser(withProfile!),
+          abonnement,
         };
       }
 
@@ -330,6 +357,35 @@ export class AuthService {
     return raw.replace(/\D/g, "");
   }
 
+  /** Même numéro avec ou sans indicatif (écart de 1 à 4 chiffres). */
+  private phonesMatch(stored: string, submitted: string): boolean {
+    if (!stored || !submitted) return false;
+    if (stored === submitted) return true;
+    const long = stored.length >= submitted.length ? stored : submitted;
+    const short = stored.length >= submitted.length ? submitted : stored;
+    const extra = long.length - short.length;
+    return (
+      short.length >= 8 && extra >= 1 && extra <= 4 && long.endsWith(short)
+    );
+  }
+
+  private matchingStoredPhone(norm: string) {
+    return Prisma.sql`(
+      regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g') = ${norm}
+      OR (
+        length(regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g')) >= 8
+        AND length(${norm}) >= 8
+        AND abs(
+          length(${norm}) - length(regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g'))
+        ) BETWEEN 1 AND 4
+        AND (
+          ${norm} LIKE '%' || regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g')
+          OR regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g') LIKE '%' || ${norm}
+        )
+      )
+    )`;
+  }
+
   /**
    * Même numéro autorisé entre un particulier et un prestataire ; interdit en doublon
    * au sein du même type de profil (table particuliers / prestataires).
@@ -344,7 +400,7 @@ export class AuthService {
     if (role === Role.PARTICULIER) {
       const rows = await this.prisma.$queryRaw<{ id: string }[]>`
         SELECT id FROM particuliers
-        WHERE regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g') = ${norm}
+        WHERE ${this.matchingStoredPhone(norm)}
         LIMIT 1
       `;
       if (rows.length > 0) {
@@ -355,7 +411,7 @@ export class AuthService {
     } else if (role === Role.PRESTATAIRE) {
       const rows = await this.prisma.$queryRaw<{ id: string }[]>`
         SELECT id FROM prestataires
-        WHERE regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g') = ${norm}
+        WHERE ${this.matchingStoredPhone(norm)}
         LIMIT 1
       `;
       if (rows.length > 0) {
@@ -399,7 +455,7 @@ export class AuthService {
       Prisma.sql`
         SELECT user_id::text
         FROM ${table}
-        WHERE regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g') = ${norm}
+        WHERE ${this.matchingStoredPhone(norm)}
         LIMIT 2
       `,
     );
@@ -474,6 +530,18 @@ export class AuthService {
       );
     }
 
+    try {
+      await this.retention.onSignificantActivity(sessionUser.id, {
+        reason: "login",
+      });
+    } catch (e) {
+      this.logger.warn(
+        `rétention login activity échouée userId=${sessionUser.id}: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+      );
+    }
+
     const access_token = this.jwtService.sign(
       {
         sub: sessionUser.id,
@@ -491,9 +559,10 @@ export class AuthService {
     > = null;
     if (sessionUser.role === Role.PRESTATAIRE) {
       try {
-        abonnement = await this.abonnementsService.getAbonnementCourant(
-          sessionUser.id,
-        );
+        const actif = Boolean(sessionUser.prestataire?.actif);
+        abonnement = actif
+          ? await this.abonnementsService.grantEssaiGratuit(sessionUser.id)
+          : await this.abonnementsService.getAbonnementCourant(sessionUser.id);
       } catch {
         abonnement = null;
       }
@@ -528,7 +597,9 @@ export class AuthService {
       this.normalizePhoneDigits(user.particulier?.telephone ?? undefined),
       this.normalizePhoneDigits(user.prestataire?.telephone ?? undefined),
     ].filter((x) => x.length > 0);
-    const hasMatch = phones.includes(telephoneNorm);
+    const hasMatch = phones.some((phone) =>
+      this.phonesMatch(phone, telephoneNorm),
+    );
 
     if (!hasMatch) {
       throw new BadRequestException(
@@ -584,9 +655,10 @@ export class AuthService {
       > = null;
       if (user.role === Role.PRESTATAIRE) {
         try {
-          abonnement = await this.abonnementsService.getAbonnementCourant(
-            user.id,
-          );
+          const actif = Boolean(user.prestataire?.actif);
+          abonnement = actif
+            ? await this.abonnementsService.grantEssaiGratuit(user.id)
+            : await this.abonnementsService.getAbonnementCourant(user.id);
         } catch {
           abonnement = null;
         }
@@ -717,14 +789,32 @@ export class AuthService {
       data.avatarUrl = raw.length > 0 ? raw : null;
     }
 
-    if (Object.keys(data).length === 0) {
+    const nextEmail = dto.email?.trim().toLowerCase();
+    if (nextEmail && nextEmail !== user.email.toLowerCase()) {
+      const taken = await this.prisma.user.findUnique({
+        where: { email: nextEmail },
+        select: { id: true },
+      });
+      if (taken && taken.id !== user.id) {
+        throw new ConflictException("Un compte existe déjà avec cet email");
+      }
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: { email: nextEmail },
+      });
+    }
+
+    if (Object.keys(data).length === 0 && !nextEmail) {
       throw new BadRequestException("Aucune donnée à mettre à jour");
     }
 
-    const updated = await this.prisma.particulier.update({
-      where: { id: part.id },
-      data,
-    });
+    const updated =
+      Object.keys(data).length === 0
+        ? part
+        : await this.prisma.particulier.update({
+            where: { id: part.id },
+            data,
+          });
 
     return {
       success: true,
@@ -735,6 +825,7 @@ export class AuthService {
         telephone: updated.telephone,
         adresse: updated.adresse,
         avatarUrl: updated.avatarUrl,
+        email: nextEmail && nextEmail.length > 0 ? nextEmail : user.email,
         latitude:
           updated.latitude != null ? this.toNumber(updated.latitude) : null,
         longitude:
@@ -845,7 +936,7 @@ export class AuthService {
       ReturnType<AbonnementsService["getAbonnementCourant"]>
     > = null;
     try {
-      abonnement = await this.abonnementsService.getAbonnementCourant(user.id);
+      abonnement = await this.abonnementsService.grantEssaiGratuit(user.id);
     } catch {
       abonnement = null;
     }
@@ -947,10 +1038,11 @@ export class AuthService {
 
   private async buildGeneratedEmailFromPhone(
     telephone: string,
+    prefix = "prestataire",
   ): Promise<string> {
     const digits = telephone.replace(/\D/g, "");
     const seed = digits.length > 0 ? digits : Date.now().toString();
-    let candidate = `prestataire-${seed}@noemail.milleservices.local`;
+    let candidate = `${prefix}-${seed}@noemail.milleservices.local`;
     let index = 1;
 
     while (true) {
@@ -961,9 +1053,207 @@ export class AuthService {
       if (!existing) {
         return candidate;
       }
-      candidate = `prestataire-${seed}-${index}@noemail.milleservices.local`;
+      candidate = `${prefix}-${seed}-${index}@noemail.milleservices.local`;
       index += 1;
     }
+  }
+
+  private async attachReferral(newUserId: string, sponsorId: string | null) {
+    if (!sponsorId) return;
+    try {
+      await this.points.awardReferral(sponsorId, newUserId);
+    } catch (error) {
+      await this.prisma.user
+        .delete({ where: { id: newUserId } })
+        .catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async listAdresses(userId: string) {
+    const part = await this.requireParticulier(userId);
+    await this.ensureProfileAddressListed(part);
+    return {
+      success: true,
+      data: await this.readAdresses(part.id),
+    };
+  }
+
+  async addAdresse(userId: string, dto: CreateAdresseDto) {
+    const part = await this.requireParticulier(userId);
+    const libelle = dto.libelle.trim();
+    const coords = await this.coordsFor(libelle, dto.latitude, dto.longitude);
+    const existing = await this.prisma.adresseEnregistree.findMany({
+      where: { particulierId: part.id },
+      select: { id: true, libelle: true },
+    });
+    const same = existing.find((row) => row.libelle.trim() === libelle);
+    if (same) {
+      return this.selectAdresse(userId, same.id);
+    }
+    const first = existing.length === 0;
+    const created = await this.prisma.adresseEnregistree.create({
+      data: {
+        particulierId: part.id,
+        libelle,
+        latitude: coords.lat,
+        longitude: coords.lng,
+        principale: first,
+      },
+    });
+    if (first) {
+      await this.applyPrincipale(part.id, created.id, libelle, coords);
+    }
+    return {
+      success: true,
+      data: await this.readAdresses(part.id),
+    };
+  }
+
+  async selectAdresse(userId: string, adresseId: string) {
+    const part = await this.requireParticulier(userId);
+    const row = await this.prisma.adresseEnregistree.findFirst({
+      where: { id: adresseId, particulierId: part.id },
+    });
+    if (!row) {
+      throw new NotFoundException("Adresse introuvable");
+    }
+    await this.applyPrincipale(
+      part.id,
+      row.id,
+      row.libelle,
+      {
+        lat: this.toNumber(row.latitude),
+        lng: this.toNumber(row.longitude),
+      },
+    );
+    return {
+      success: true,
+      data: await this.readAdresses(part.id),
+    };
+  }
+
+  private async requireParticulier(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { particulier: true },
+    });
+    const part = user?.particulier;
+    if (!user || !part) {
+      throw new UnauthorizedException("Profil particulier introuvable");
+    }
+    if (part.statut === ParticulierStatut.INACTIF) {
+      throw new BadRequestException("Ce compte a été désactivé.");
+    }
+    return part;
+  }
+
+  private async ensureProfileAddressListed(part: {
+    id: string;
+    adresse: string | null;
+    latitude: { toString(): string } | number | null;
+    longitude: { toString(): string } | number | null;
+  }) {
+    const actuelle = (part.adresse ?? "").trim();
+    const rows = await this.prisma.adresseEnregistree.findMany({
+      where: { particulierId: part.id },
+    });
+    if (actuelle.length < 3) {
+      if (rows.length > 0 && !rows.some((row) => row.principale)) {
+        await this.prisma.adresseEnregistree.update({
+          where: { id: rows[0].id },
+          data: { principale: true },
+        });
+      }
+      return;
+    }
+    const match = rows.find((row) => row.libelle.trim() === actuelle);
+    if (!match) {
+      await this.prisma.adresseEnregistree.updateMany({
+        where: { particulierId: part.id },
+        data: { principale: false },
+      });
+      await this.prisma.adresseEnregistree.create({
+        data: {
+          particulierId: part.id,
+          libelle: actuelle,
+          latitude: this.toNumber(part.latitude),
+          longitude: this.toNumber(part.longitude),
+          principale: true,
+        },
+      });
+      return;
+    }
+    if (!match.principale) {
+      await this.prisma.adresseEnregistree.updateMany({
+        where: { particulierId: part.id },
+        data: { principale: false },
+      });
+      await this.prisma.adresseEnregistree.update({
+        where: { id: match.id },
+        data: { principale: true },
+      });
+    }
+  }
+
+  private async applyPrincipale(
+    particulierId: string,
+    adresseId: string,
+    libelle: string,
+    coords: { lat: number | null; lng: number | null },
+  ) {
+    await this.prisma.adresseEnregistree.updateMany({
+      where: { particulierId },
+      data: { principale: false },
+    });
+    await this.prisma.adresseEnregistree.update({
+      where: { id: adresseId },
+      data: { principale: true },
+    });
+    await this.prisma.particulier.update({
+      where: { id: particulierId },
+      data: {
+        adresse: libelle,
+        latitude: coords.lat,
+        longitude: coords.lng,
+      },
+    });
+  }
+
+  private async coordsFor(
+    libelle: string,
+    latitude?: number,
+    longitude?: number,
+  ) {
+    if (
+      latitude != null &&
+      longitude != null &&
+      !Number.isNaN(latitude) &&
+      !Number.isNaN(longitude)
+    ) {
+      return { lat: latitude, lng: longitude };
+    }
+    try {
+      const coords = await this.geocodingService.geocodeWithFallbacks(libelle);
+      if (coords) return { lat: coords.lat, lng: coords.lng };
+    } catch {
+      // L'adresse reste enregistrée même si le géocodage échoue.
+    }
+    return { lat: null, lng: null };
+  }
+
+  private async readAdresses(particulierId: string) {
+    const rows = await this.prisma.adresseEnregistree.findMany({
+      where: { particulierId },
+      orderBy: [{ principale: "desc" }, { createdAt: "asc" }],
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      libelle: row.libelle,
+      latitude: this.toNumber(row.latitude),
+      longitude: this.toNumber(row.longitude),
+      principale: row.principale,
+    }));
   }
 
   private sanitizeUser(user: {
@@ -971,6 +1261,7 @@ export class AuthService {
     email: string;
     role: Role;
     emailVerified: boolean;
+    codeParrainage?: string | null;
     createdAt: Date;
     updatedAt: Date;
     particulier?: Record<string, unknown> | null;
@@ -993,6 +1284,7 @@ export class AuthService {
       email: user.email,
       role: user.role,
       emailVerified: user.emailVerified,
+      codeParrainage: user.codeParrainage ?? null,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
       particulier: mapProfile(user.particulier),

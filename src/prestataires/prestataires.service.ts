@@ -1,5 +1,9 @@
-import { Injectable, BadRequestException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
+import {
+  formatAvisPublicAvatar,
+  formatAvisPublicNom,
+} from "./avis-display.util.js";
 import { resolveHourlyTarifForPrestation } from "../prestations/service-catalog-tarif.util.js";
 import {
   StatutDocument,
@@ -9,7 +13,10 @@ import {
 import { CreatePrestatairePhotoDto } from "./dto/create-photo.dto.js";
 import { GeocodingService } from "../geocoding/geocoding.service.js";
 import { UpdateMePrestataireDto } from "./dto/update-me.dto.js";
+import { UpsertOffrePrestationDto } from "./dto/upsert-offre-prestation.dto.js";
 import { NotificationsService } from "../notifications/notifications.service.js";
+import { YasSmsService } from "../sms/yas-sms.service.js";
+import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { PRESTATAIRE_TYPE_DOCUMENTS_CATALOG } from "./type-documents.catalog.js";
 import { collapseDuplicateNameTokens } from "../common/display-name.util.js";
 
@@ -64,6 +71,8 @@ export class PrestatairesService {
     private readonly prisma: PrismaService,
     private readonly geocodingService: GeocodingService,
     private readonly notifications: NotificationsService,
+    private readonly sms: YasSmsService,
+    private readonly abonnements: AbonnementsService,
   ) {}
 
   /**
@@ -174,6 +183,7 @@ export class PrestatairesService {
         where: {
           id: { in: prestataireIds },
           actif: true,
+          disponible: true,
           statutVerification: StatutVerificationPrestataire.VERIFIE,
           latitude: { not: null },
           longitude: { not: null },
@@ -182,7 +192,13 @@ export class PrestatairesService {
           avis: { select: { note: true } },
           servicesProposes: {
             where: { actif: true },
-            include: { service: true },
+            include: {
+              service: true,
+              offres: {
+                where: { actif: true },
+                orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+              },
+            },
           },
         },
       });
@@ -215,6 +231,7 @@ export class PrestatairesService {
       const tousPrestataires = await this.prisma.prestataire.findMany({
         where: {
           actif: true,
+          disponible: true,
           statutVerification: StatutVerificationPrestataire.VERIFIE,
           latitude: { not: null },
           longitude: { not: null },
@@ -223,7 +240,13 @@ export class PrestatairesService {
           avis: { select: { note: true } },
           servicesProposes: {
             where: { actif: true },
-            include: { service: true },
+            include: {
+              service: true,
+              offres: {
+                where: { actif: true },
+                orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+              },
+            },
           },
         },
       });
@@ -256,6 +279,7 @@ export class PrestatairesService {
       const proches = await this.prisma.prestataire.findMany({
         where: {
           actif: true,
+          disponible: true,
           statutVerification: StatutVerificationPrestataire.VERIFIE,
           latitude: { not: null },
           longitude: { not: null },
@@ -264,7 +288,13 @@ export class PrestatairesService {
           avis: { select: { note: true } },
           servicesProposes: {
             where: { actif: true },
-            include: { service: true },
+            include: {
+              service: true,
+              offres: {
+                where: { actif: true },
+                orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+              },
+            },
           },
         },
       });
@@ -308,6 +338,7 @@ export class PrestatairesService {
         adresse: prestataire.adresse,
         telephone: prestataire.telephone,
         bio: prestataire.bio,
+        anneesExperience: prestataire.anneesExperience ?? null,
         avatarUrl: prestataire.avatarUrl,
         zoneIntervention: prestataire.zoneIntervention,
         statutVerification: prestataire.statutVerification,
@@ -327,13 +358,110 @@ export class PrestatairesService {
               slug: ps.service?.slug,
               icone: ps.service?.icone ?? null,
               tarifHoraire: resolveHourlyTarifForPrestation(ps),
+              prixDeplacement:
+                ps.prixDeplacement != null ? Number(ps.prixDeplacement) : null,
               description: ps.description ?? null,
+              prestations: Array.isArray(ps.offres)
+                ? ps.offres.map((offre: any) => ({
+                    id: offre.id,
+                    cataloguePrestationId: offre.cataloguePrestationId ?? null,
+                    libelle: offre.libelle,
+                    description: offre.description ?? null,
+                    prix: offre.prix != null ? Number(offre.prix) : null,
+                  }))
+                : [],
             }))
           : [],
       }),
     );
 
     return { listeProximite, prestataires };
+  }
+
+  /**
+   * Prestataires ayant reçu une demande, du plus récent au plus ancien.
+   * Sert de repli quand aucun favori noté n'est disponible.
+   */
+  async getPrestatairesRecemmentDemandes(limit = 12) {
+    const demandes = await this.prisma.prestation.findMany({
+      orderBy: { createdAt: "desc" },
+      select: { prestataireId: true },
+      take: 80,
+    });
+    const ids: string[] = [];
+    for (const demande of demandes) {
+      if (ids.includes(demande.prestataireId)) continue;
+      ids.push(demande.prestataireId);
+      if (ids.length >= limit) break;
+    }
+    if (ids.length === 0) return { prestataires: [] };
+
+    const rows = await this.prisma.prestataire.findMany({
+      where: { id: { in: ids }, actif: true, disponible: true },
+      include: {
+        avis: { select: { note: true } },
+        servicesProposes: {
+          where: { actif: true },
+          include: {
+            service: true,
+            offres: {
+              where: { actif: true },
+              orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+            },
+          },
+        },
+      },
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const prestataires = ids
+      .map((id) => byId.get(id))
+      .filter((row): row is NonNullable<typeof row> => row != null)
+      .map((prestataire) => {
+        const notes = prestataire.avis.map((avis) => avis.note);
+        const noteMoyenne =
+          notes.length > 0
+            ? notes.reduce((sum, note) => sum + note, 0) / notes.length
+            : 0;
+        return {
+          id: prestataire.id,
+          nom: collapseDuplicateNameTokens(prestataire.nom),
+          adresse: prestataire.adresse,
+          telephone: prestataire.telephone,
+          bio: prestataire.bio,
+          anneesExperience: prestataire.anneesExperience ?? null,
+          avatarUrl: prestataire.avatarUrl,
+          zoneIntervention: prestataire.zoneIntervention,
+          statutVerification: prestataire.statutVerification,
+          noteMoyenne: Math.round(noteMoyenne * 10) / 10,
+          noteSur: NOTE_MAX,
+          nbAvis: notes.length,
+          distanceMetres: 0,
+          latitude:
+            prestataire.latitude != null ? Number(prestataire.latitude) : null,
+          longitude:
+            prestataire.longitude != null
+              ? Number(prestataire.longitude)
+              : null,
+          services: prestataire.servicesProposes.map((ps) => ({
+            id: ps.service?.id,
+            prestataireServiceId: ps.id,
+            libelle: ps.service?.libelle,
+            slug: ps.service?.slug,
+            icone: ps.service?.icone ?? null,
+            tarifHoraire: resolveHourlyTarifForPrestation(ps),
+            prixDeplacement:
+              ps.prixDeplacement != null ? Number(ps.prixDeplacement) : null,
+            description: ps.description ?? null,
+            prestations: ps.offres.map((offre) => ({
+              id: offre.id,
+              libelle: offre.libelle,
+              description: offre.description ?? null,
+              prix: offre.prix != null ? Number(offre.prix) : null,
+            })),
+          })),
+        };
+      });
+    return { prestataires };
   }
 
   /**
@@ -470,6 +598,7 @@ export class PrestatairesService {
 
     const baseWhere: Record<string, unknown> = {
       actif: true,
+      disponible: true,
       statutVerification: StatutVerificationPrestataire.VERIFIE,
       latitude: { not: null },
       longitude: { not: null },
@@ -479,7 +608,13 @@ export class PrestatairesService {
       avis: { select: { note: true } },
       servicesProposes: {
         where: { actif: true },
-        include: { service: true },
+        include: {
+              service: true,
+              offres: {
+                where: { actif: true },
+                orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+              },
+            },
       },
     };
 
@@ -491,7 +626,7 @@ export class PrestatairesService {
         serviceFilter.serviceId = serviceId;
       }
       if (tarifFilter) {
-        serviceFilter.tarifHoraire = tarifFilter;
+        serviceFilter.offres = { some: { actif: true, prix: tarifFilter } };
       }
       where = {
         ...baseWhere,
@@ -541,6 +676,24 @@ export class PrestatairesService {
       return b.noteMoyenne - a.noteMoyenne;
     });
 
+    const ids = ordonnes.map(({ prestataire }) => prestataire.id);
+    const missionRows =
+      ids.length === 0
+        ? []
+        : await this.prisma.prestation.groupBy({
+            by: ["prestataireId"],
+            where: {
+              prestataireId: { in: ids },
+              statut: {
+                in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE],
+              },
+            },
+            _count: { _all: true },
+          });
+    const missionsById = new Map(
+      missionRows.map((row) => [row.prestataireId, row._count._all]),
+    );
+
     return ordonnes.map(
       ({ prestataire, noteMoyenne, nbAvis, distanceMetres }) => ({
         id: prestataire.id,
@@ -548,12 +701,14 @@ export class PrestatairesService {
         adresse: prestataire.adresse,
         telephone: prestataire.telephone,
         bio: prestataire.bio,
+        anneesExperience: prestataire.anneesExperience ?? null,
         avatarUrl: prestataire.avatarUrl,
         zoneIntervention: prestataire.zoneIntervention,
         statutVerification: prestataire.statutVerification,
         noteMoyenne: Math.round(noteMoyenne * 10) / 10,
         noteSur: NOTE_MAX,
         nbAvis,
+        nbMissions: missionsById.get(prestataire.id) ?? 0,
         distanceMetres,
         latitude:
           prestataire.latitude != null ? Number(prestataire.latitude) : null,
@@ -567,7 +722,18 @@ export class PrestatairesService {
               slug: ps.service?.slug,
               icone: ps.service?.icone ?? null,
               tarifHoraire: resolveHourlyTarifForPrestation(ps),
+              prixDeplacement:
+                ps.prixDeplacement != null ? Number(ps.prixDeplacement) : null,
               description: ps.description ?? null,
+              prestations: Array.isArray(ps.offres)
+                ? ps.offres.map((offre: any) => ({
+                    id: offre.id,
+                    cataloguePrestationId: offre.cataloguePrestationId ?? null,
+                    libelle: offre.libelle,
+                    description: offre.description ?? null,
+                    prix: offre.prix != null ? Number(offre.prix) : null,
+                  }))
+                : [],
             }))
           : [],
       }),
@@ -575,17 +741,28 @@ export class PrestatairesService {
   }
 
   /**
-   * Nombre de prestations en attente et terminées pour le prestataire connecté.
+   * Stats affichées sur l'accueil prestataire.
    */
   async getPrestationStats(prestataireUserId: string) {
     const prestataire = await this.prisma.prestataire.findUnique({
       where: { userId: prestataireUserId },
-      select: { id: true },
+      select: { id: true, actif: true, disponible: true },
     });
     if (!prestataire) {
       throw new BadRequestException("Profil prestataire introuvable");
     }
-    const [enAttente, terminee] = await Promise.all([
+
+    const startOfWeek = this._startOfWeek(new Date());
+
+    const [
+      enAttente,
+      terminee,
+      acceptee,
+      enCours,
+      refusee,
+      avisAgg,
+      semaineRows,
+    ] = await Promise.all([
       this.prisma.prestation.count({
         where: {
           prestataireId: prestataire.id,
@@ -598,13 +775,113 @@ export class PrestatairesService {
           statut: { in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE] },
         },
       }),
+      this.prisma.prestation.count({
+        where: {
+          prestataireId: prestataire.id,
+          statut: StatutPrestation.ACCEPTEE,
+        },
+      }),
+      this.prisma.prestation.count({
+        where: {
+          prestataireId: prestataire.id,
+          statut: StatutPrestation.EN_COURS,
+        },
+      }),
+      this.prisma.prestation.count({
+        where: {
+          prestataireId: prestataire.id,
+          statut: StatutPrestation.REFUSEE,
+        },
+      }),
+      this.prisma.avisPrestataire.aggregate({
+        where: { prestataireId: prestataire.id },
+        _avg: { note: true },
+        _count: { _all: true },
+      }),
+      this.prisma.prestation.findMany({
+        where: {
+          prestataireId: prestataire.id,
+          statut: { in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE] },
+          OR: [
+            { completedAt: { gte: startOfWeek } },
+            {
+              completedAt: null,
+              updatedAt: { gte: startOfWeek },
+            },
+          ],
+        },
+        select: {
+          completedAt: true,
+          updatedAt: true,
+          budget: true,
+          lignes: { select: { prix: true } },
+        },
+      }),
     ]);
-    return { enAttente, terminee };
+
+    const acceptedFlow = acceptee + enCours + terminee;
+    const decided = acceptedFlow + refusee;
+    const tauxAcceptation =
+      decided > 0 ? Math.round((acceptedFlow / decided) * 100) : null;
+
+    const missionsParJour = [0, 0, 0, 0, 0, 0, 0];
+    let gainsSemaineFcfa = 0;
+    for (const row of semaineRows) {
+      const when = row.completedAt ?? row.updatedAt;
+      const dayIndex = this._weekdayIndexMon0(when);
+      if (dayIndex >= 0 && dayIndex < 7) {
+        missionsParJour[dayIndex] += 1;
+      }
+      const fromLignes = row.lignes.reduce(
+        (sum, ligne) => sum + (ligne.prix != null ? Number(ligne.prix) : 0),
+        0,
+      );
+      if (fromLignes > 0) {
+        gainsSemaineFcfa += fromLignes;
+      } else if (row.budget != null) {
+        gainsSemaineFcfa += Number(row.budget);
+      }
+    }
+
+    const noteMoyenne =
+      avisAgg._count._all > 0 && avisAgg._avg.note != null
+        ? Math.round(Number(avisAgg._avg.note) * 10) / 10
+        : null;
+
+    return {
+      enAttente,
+      terminee,
+      missions: terminee,
+      noteMoyenne,
+      nbAvis: avisAgg._count._all,
+      tauxAcceptation,
+      actif: prestataire.actif,
+      disponible: prestataire.disponible,
+      gainsSemaineFcfa: Math.round(gainsSemaineFcfa),
+      missionsParJour,
+    };
+  }
+
+  /** Lundi 00:00 local. */
+  private _startOfWeek(now: Date): Date {
+    const d = new Date(now);
+    const day = d.getDay(); // 0=dimanche
+    const diff = day === 0 ? -6 : 1 - day;
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() + diff);
+    return d;
+  }
+
+  /** 0=lundi … 6=dimanche */
+  private _weekdayIndexMon0(date: Date): number {
+    const day = date.getDay();
+    return day === 0 ? 6 : day - 1;
   }
 
   /**
    * Mise à jour du statut de vérification d'un prestataire (par un admin).
-   * Envoie une notification au prestataire quand ses documents sont validés ou refusés.
+   * Envoie push + SMS pour suivre l'évolution du dossier.
+   * Si VERIFIE : active le compte et attribue un abonnement gratuit s'il n'en a pas.
    */
   async updateStatutVerification(
     prestataireId: string,
@@ -619,20 +896,72 @@ export class PrestatairesService {
           ? { actif: true }
           : {}),
       },
-      include: {
-        user: { select: { id: true } },
+      select: {
+        id: true,
+        userId: true,
+        telephone: true,
+        statutVerification: true,
       },
     });
 
+    if (statut === StatutVerificationPrestataire.VERIFIE) {
+      await this.abonnements.grantEssaiGratuit(prestataire.userId);
+    }
+
+    await this.notifyVerificationStatusChange({
+      prestataireId: prestataire.id,
+      userId: prestataire.userId,
+      telephone: prestataire.telephone,
+      statut,
+      motifRefus,
+    });
+
+    return {
+      id: prestataire.id,
+      statutVerification: prestataire.statutVerification,
+    };
+  }
+
+  /**
+   * Push + SMS d'évolution du dossier (EN_ATTENTE / VERIFIE / REFUSE).
+   * Ne lève pas d'erreur si l'SMS échoue.
+   */
+  async notifyVerificationStatusChange(params: {
+    prestataireId: string;
+    userId: string;
+    telephone?: string | null;
+    statut: StatutVerificationPrestataire;
+    motifRefus?: string;
+    /** Doc partiellement validé alors que le dossier reste EN_ATTENTE. */
+    documentProgress?: boolean;
+  }) {
+    const { prestataireId, userId, telephone, statut, motifRefus } = params;
     let title: string | null = null;
     let body: string | null = null;
     let type: string | undefined;
+    let smsText: string | null = null;
 
-    if (statut === StatutVerificationPrestataire.VERIFIE) {
+    if (params.documentProgress) {
+      title = "Document validé";
+      body =
+        "Un de vos documents a été validé. Votre dossier est toujours en cours de vérification.";
+      type = "prestataire_document_valide";
+      smsText =
+        "Mille Services: un de vos documents a ete valide. Verification toujours en cours. Suivez l'app.";
+    } else if (statut === StatutVerificationPrestataire.EN_ATTENTE) {
+      title = "Dossier reçu";
+      body =
+        "Votre dossier a bien été reçu. La vérification est en cours. Suivez l'avancement dans l'application.";
+      type = "prestataire_dossier_en_attente";
+      smsText =
+        "Mille Services: dossier recu. Verification en cours. Suivez l'avancement dans l'application.";
+    } else if (statut === StatutVerificationPrestataire.VERIFIE) {
       title = "Profil vérifié";
       body =
         "Vos documents ont été validés. Votre profil est maintenant visible dans les recherches.";
       type = "prestataire_documents_valides";
+      smsText =
+        "Mille Services: vos documents sont valides. Votre profil est maintenant visible.";
     } else if (statut === StatutVerificationPrestataire.REFUSE) {
       title = "Profil refusé";
       body =
@@ -640,21 +969,21 @@ export class PrestatairesService {
           ? motifRefus
           : "Vos documents n'ont pas été validés. Merci de vérifier les informations envoyées et de les soumettre à nouveau.";
       type = "prestataire_documents_refuses";
+      smsText =
+        "Mille Services: dossier refuse. Ouvrez l'application pour corriger et renvoyer vos documents.";
     }
 
     if (title) {
-      await this.notifications.sendToUser(prestataire.userId, {
+      await this.notifications.sendToUser(userId, {
         title,
         body: body ?? undefined,
         type,
-        data: { prestataireId: prestataire.id },
+        data: { prestataireId },
       });
     }
-
-    return {
-      id: prestataire.id,
-      statutVerification: prestataire.statutVerification,
-    };
+    if (smsText) {
+      await this.sms.send(telephone, smsText);
+    }
   }
 
   /**
@@ -669,7 +998,12 @@ export class PrestatairesService {
   ) {
     const prestataire = await this.prisma.prestataire.findUnique({
       where: { userId },
-      select: { id: true },
+      select: {
+        id: true,
+        userId: true,
+        telephone: true,
+        statutVerification: true,
+      },
     });
     if (!prestataire) {
       throw new BadRequestException("Profil prestataire introuvable");
@@ -720,18 +1054,30 @@ export class PrestatairesService {
       );
     }
 
-    const allOnboardingDocsPresent =
-      await this.prestataireHasAllOnboardingDocuments(prestataire.id);
+    const requiredDocsPresent =
+      await this.prestataireHasRequiredValidationDocuments(prestataire.id);
+    const previousStatus = prestataire.statutVerification;
+    const nextStatus = requiredDocsPresent
+      ? StatutVerificationPrestataire.EN_ATTENTE
+      : StatutVerificationPrestataire.NON_VERIFIE;
 
     const updated = await this.prisma.prestataire.update({
       where: { id: prestataire.id },
-      data: {
-        statutVerification: allOnboardingDocsPresent
-          ? StatutVerificationPrestataire.EN_ATTENTE
-          : StatutVerificationPrestataire.NON_VERIFIE,
-      },
+      data: { statutVerification: nextStatus },
       select: { id: true, statutVerification: true },
     });
+
+    if (
+      nextStatus === StatutVerificationPrestataire.EN_ATTENTE &&
+      previousStatus !== StatutVerificationPrestataire.EN_ATTENTE
+    ) {
+      await this.notifyVerificationStatusChange({
+        prestataireId: prestataire.id,
+        userId: prestataire.userId,
+        telephone: prestataire.telephone,
+        statut: StatutVerificationPrestataire.EN_ATTENTE,
+      });
+    }
 
     return {
       id: updated.id,
@@ -739,13 +1085,13 @@ export class PrestatairesService {
     };
   }
 
-  /** Les 4 types du catalogue onboarding (CNI recto/verso, certificat, diplôme). */
-  private async prestataireHasAllOnboardingDocuments(
+  /** Documents obligatoires du catalogue (CNI recto + verso). */
+  private async prestataireHasRequiredValidationDocuments(
     prestataireId: string,
   ): Promise<boolean> {
-    const requiredCodes = PRESTATAIRE_TYPE_DOCUMENTS_CATALOG.map(
-      (item) => item.code,
-    );
+    const requiredCodes = PRESTATAIRE_TYPE_DOCUMENTS_CATALOG.filter(
+      (item) => item.obligatoire,
+    ).map((item) => item.code);
     const docs = await this.prisma.prestataireDocument.findMany({
       where: {
         prestataireId,
@@ -838,7 +1184,7 @@ export class PrestatairesService {
     }
     return this.prisma.prestatairePhoto.findMany({
       where: { prestataireId: prestataire.id },
-      orderBy: [{ ordre: "asc" }, { createdAt: "asc" }],
+      orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
     });
   }
 
@@ -891,7 +1237,7 @@ export class PrestatairesService {
   async getPhotosByPrestataire(prestataireId: string) {
     return this.prisma.prestatairePhoto.findMany({
       where: { prestataireId },
-      orderBy: [{ ordre: "asc" }, { createdAt: "asc" }],
+      orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
     });
   }
 
@@ -903,18 +1249,21 @@ export class PrestatairesService {
       where: { prestataireId },
       orderBy: { createdAt: "desc" },
       include: {
-        particulier: { select: { nom: true, prenom: true } },
+        particulier: { select: { nom: true, prenom: true, avatarUrl: true } },
       },
     });
     return rows.map((a) => ({
       id: a.id,
-      nomClient:
-        [a.particulier.prenom, a.particulier.nom]
-          .filter(Boolean)
-          .join(" ")
-          .trim() || "Client",
+      nomClient: formatAvisPublicNom({
+        prenom: a.particulier.prenom,
+        nom: a.particulier.nom,
+      }),
       note: a.note,
       commentaire: a.commentaire ?? null,
+      anonyme: a.anonyme,
+      avatarUrl: formatAvisPublicAvatar({
+        avatarUrl: a.particulier.avatarUrl,
+      }),
     }));
   }
 
@@ -933,14 +1282,16 @@ export class PrestatairesService {
     });
     return rows.map((a) => ({
       id: a.id,
-      nomClient:
-        [a.particulier.prenom, a.particulier.nom]
-          .filter(Boolean)
-          .join(" ")
-          .trim() || "Client",
+      nomClient: formatAvisPublicNom({
+        prenom: a.particulier.prenom,
+        nom: a.particulier.nom,
+      }),
       note: a.note,
       commentaire: a.commentaire ?? null,
-      avatarUrl: a.particulier.avatarUrl ?? null,
+      anonyme: a.anonyme,
+      avatarUrl: formatAvisPublicAvatar({
+        avatarUrl: a.particulier.avatarUrl,
+      }),
     }));
   }
 
@@ -951,7 +1302,7 @@ export class PrestatairesService {
   async updateMe(userId: string, dto: UpdateMePrestataireDto) {
     const prestataire = await this.prisma.prestataire.findUnique({
       where: { userId },
-      select: { id: true },
+      select: { id: true, statutVerification: true },
     });
     if (!prestataire) {
       throw new BadRequestException("Profil prestataire introuvable");
@@ -979,6 +1330,17 @@ export class PrestatairesService {
     }
 
     const data: Record<string, unknown> = {};
+    if (dto.disponible !== undefined) {
+      if (
+        prestataire.statutVerification !==
+        StatutVerificationPrestataire.VERIFIE
+      ) {
+        throw new BadRequestException(
+          "Le profil doit être vérifié pour changer la disponibilité",
+        );
+      }
+      data.disponible = dto.disponible;
+    }
     if (dto.nom !== undefined) {
       const nom = dto.nom.trim();
       if (!nom) {
@@ -995,6 +1357,15 @@ export class PrestatairesService {
     if (dto.bio !== undefined) {
       const bio = dto.bio.trim();
       data.bio = bio.length > 0 ? bio : null;
+    }
+    if (dto.anneesExperience !== undefined) {
+      const years = Number(dto.anneesExperience);
+      if (!Number.isFinite(years) || years < 0 || years > 60) {
+        throw new BadRequestException(
+          "Le nombre d'années d'expérience doit être entre 0 et 60",
+        );
+      }
+      data.anneesExperience = Math.round(years);
     }
     if (lat != null) {
       data.latitude = lat;
@@ -1070,9 +1441,217 @@ export class PrestatairesService {
       telephone: updated.telephone,
       adresse: updated.adresse,
       bio: updated.bio,
+      anneesExperience: updated.anneesExperience ?? null,
       avatarUrl: updated.avatarUrl,
       latitude: updated.latitude != null ? Number(updated.latitude) : null,
       longitude: updated.longitude != null ? Number(updated.longitude) : null,
+    };
+  }
+
+  /**
+   * Services actifs du prestataire, avec toutes ses prestations (actives ou non).
+   */
+  async getMyCatalogue(userId: string) {
+    const prestataire = await this.requirePrestataire(userId);
+    const rows = await this.prisma.prestataireService.findMany({
+      where: { prestataireId: prestataire.id, actif: true },
+      include: {
+        service: true,
+        offres: {
+          orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+        },
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    return rows.map((row) => ({
+      id: row.service.id,
+      prestataireServiceId: row.id,
+      libelle: row.service.libelle,
+      icone: row.service.icone ?? null,
+      prixDeplacement:
+        row.prixDeplacement != null ? Number(row.prixDeplacement) : null,
+      prestations: row.offres.map((offre) => this.formatOffre(offre)),
+    }));
+  }
+
+  async updatePrixDeplacement(
+    userId: string,
+    serviceId: string,
+    prixDeplacement: number,
+  ) {
+    const prestataire = await this.requirePrestataire(userId);
+    const link = await this.prisma.prestataireService.findFirst({
+      where: {
+        prestataireId: prestataire.id,
+        serviceId,
+        actif: true,
+      },
+    });
+    if (!link) {
+      throw new BadRequestException(
+        "Activez d'abord ce service dans vos informations",
+      );
+    }
+    const updated = await this.prisma.prestataireService.update({
+      where: { id: link.id },
+      data: { prixDeplacement },
+      include: { service: true },
+    });
+    return {
+      id: updated.service.id,
+      prestataireServiceId: updated.id,
+      libelle: updated.service.libelle,
+      prixDeplacement:
+        updated.prixDeplacement != null
+          ? Number(updated.prixDeplacement)
+          : null,
+    };
+  }
+
+  async createOffre(
+    userId: string,
+    serviceId: string,
+    dto: UpsertOffrePrestationDto,
+  ) {
+    const prestataire = await this.requirePrestataire(userId);
+    const link = await this.prisma.prestataireService.findFirst({
+      where: {
+        prestataireId: prestataire.id,
+        serviceId,
+        actif: true,
+      },
+    });
+    if (!link) {
+      throw new BadRequestException(
+        "Activez d'abord ce service dans vos informations",
+      );
+    }
+    const cataloguePrestationId =
+      dto.cataloguePrestationId?.trim() || undefined;
+    if (cataloguePrestationId) {
+      const catalogue = await this.prisma.cataloguePrestation.findFirst({
+        where: {
+          id: cataloguePrestationId,
+          serviceId,
+          actif: true,
+        },
+        select: { id: true },
+      });
+      if (!catalogue) {
+        throw new BadRequestException("Prestation catalogue introuvable");
+      }
+      const existing = await this.prisma.offrePrestation.findFirst({
+        where: {
+          prestataireServiceId: link.id,
+          cataloguePrestationId,
+        },
+      });
+      if (existing) {
+        const updated = await this.prisma.offrePrestation.update({
+          where: { id: existing.id },
+          data: {
+            libelle: dto.libelle.trim(),
+            description: dto.description?.trim() || null,
+            prix: dto.prix ?? null,
+            actif: true,
+          },
+        });
+        return this.formatOffre(updated);
+      }
+    }
+    const ordre = await this.prisma.offrePrestation.count({
+      where: { prestataireServiceId: link.id },
+    });
+    const created = await this.prisma.offrePrestation.create({
+      data: {
+        prestataireServiceId: link.id,
+        cataloguePrestationId: cataloguePrestationId ?? null,
+        libelle: dto.libelle.trim(),
+        description: dto.description?.trim() || null,
+        prix: dto.prix ?? null,
+        ordre,
+      },
+    });
+    return this.formatOffre(created);
+  }
+
+  async updateOffre(
+    userId: string,
+    offreId: string,
+    dto: UpsertOffrePrestationDto,
+  ) {
+    const offre = await this.requireOwnOffre(userId, offreId);
+    const updated = await this.prisma.offrePrestation.update({
+      where: { id: offre.id },
+      data: {
+        libelle: dto.libelle.trim(),
+        description: dto.description?.trim() || null,
+        prix: dto.prix ?? null,
+        actif: true,
+        ...(dto.cataloguePrestationId?.trim()
+          ? { cataloguePrestationId: dto.cataloguePrestationId.trim() }
+          : {}),
+      },
+    });
+    return this.formatOffre(updated);
+  }
+
+  async deleteOffre(userId: string, offreId: string) {
+    const offre = await this.requireOwnOffre(userId, offreId);
+    const used = await this.prisma.demandePrestation.count({
+      where: { offrePrestationId: offre.id },
+    });
+    if (used > 0) {
+      const hidden = await this.prisma.offrePrestation.update({
+        where: { id: offre.id },
+        data: { actif: false },
+      });
+      return this.formatOffre(hidden);
+    }
+    await this.prisma.offrePrestation.delete({ where: { id: offre.id } });
+    return { id: offre.id, deleted: true };
+  }
+
+  private async requirePrestataire(userId: string) {
+    const prestataire = await this.prisma.prestataire.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    if (!prestataire) {
+      throw new BadRequestException("Profil prestataire introuvable");
+    }
+    return prestataire;
+  }
+
+  private async requireOwnOffre(userId: string, offreId: string) {
+    const prestataire = await this.requirePrestataire(userId);
+    const offre = await this.prisma.offrePrestation.findFirst({
+      where: {
+        id: offreId,
+        prestataireService: { prestataireId: prestataire.id },
+      },
+    });
+    if (!offre) {
+      throw new NotFoundException("Prestation introuvable");
+    }
+    return offre;
+  }
+
+  private formatOffre(offre: {
+    id: string;
+    libelle: string;
+    description: string | null;
+    prix: unknown;
+    actif: boolean;
+    cataloguePrestationId?: string | null;
+  }) {
+    return {
+      id: offre.id,
+      libelle: offre.libelle,
+      description: offre.description,
+      prix: offre.prix != null ? Number(offre.prix) : null,
+      actif: offre.actif,
+      cataloguePrestationId: offre.cataloguePrestationId ?? null,
     };
   }
 }

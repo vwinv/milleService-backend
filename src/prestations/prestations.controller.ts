@@ -11,6 +11,7 @@ import {
 import { PrestationsService } from "./prestations.service.js";
 import { CreatePrestationDto } from "./dto/create-prestation.dto.js";
 import { PayerPrestationDto } from "./dto/payer-prestation.dto.js";
+import { InitPrestationPaymentDto } from "./dto/init-prestation-payment.dto.js";
 import { NoterPrestationDto } from "./dto/noter-prestation.dto.js";
 import {
   SoftPayPrestationBodyDto,
@@ -122,8 +123,23 @@ export class PrestationsController {
   initPaydunya(
     @CurrentUser() user: CurrentUserPayload,
     @Param("id") id: string,
+    @Body() dto: InitPrestationPaymentDto,
   ) {
-    return this.prestations.initPaydunyaCheckout(user.userId, id);
+    return this.prestations.initPaydunyaCheckout(
+      user.userId,
+      id,
+      dto.points ?? 0,
+    );
+  }
+
+  @Post(":id/paiement/points/annuler")
+  @UseGuards(RolesGuard)
+  @Roles("PARTICULIER")
+  releasePoints(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("id") id: string,
+  ) {
+    return this.prestations.releasePointReservation(user.userId, id);
   }
 
   /** Paiement mobile (Wave, Orange Money, Free Money) via SoftPay PayDunya Sénégal. */

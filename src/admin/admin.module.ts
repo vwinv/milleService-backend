@@ -5,6 +5,9 @@ import { NotificationsModule } from "../notifications/notifications.module.js";
 import { WalletsModule } from "../wallets/wallets.module.js";
 import { SamirPayModule } from "../samirpay/samirpay.module.js";
 import { AbonnementsModule } from "../abonnements/abonnements.module.js";
+import { PointsModule } from "../points/points.module.js";
+import { PrestatairesModule } from "../prestataires/prestataires.module.js";
+import { AppVersionModule } from "../app-version/app-version.module.js";
 import { AdminController } from "./admin.controller.js";
 
 @Module({
@@ -15,6 +18,9 @@ import { AdminController } from "./admin.controller.js";
     WalletsModule,
     SamirPayModule,
     AbonnementsModule,
+    PointsModule,
+    PrestatairesModule,
+    AppVersionModule,
   ],
   controllers: [AdminController],
 })

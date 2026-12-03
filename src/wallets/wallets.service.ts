@@ -1,11 +1,7 @@
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { TransactionType, WalletType } from "../../generated/prisma/client.js";
-import {
-  computePlatformTakePrestationFcfa,
-  PRESTATION_SERVICE_FEE_FCFA,
-  PRESTATION_TRAVEL_FEE_FCFA,
-} from "../prestations/prestation-billing.util.js";
+import { computePlatformTakePrestationFcfa } from "../prestations/prestation-billing.util.js";
 
 type TxClient = PrismaService | Parameters<PrismaService["$transaction"]>[0];
 
@@ -102,37 +98,19 @@ export class WalletsService {
   }
 
   /**
-   * Plateforme : (taux × travail) + frais de service. Prestataire : brut − ce montant
-   * (= travail×(1−taux) + déplacement si brut = travail + frais service + déplacement).
-   * Sans opts : déduit travail = brut − frais fixes catalogue (répli aligné facturation).
+   * Plateforme : taux × somme des prestations. Prestataire : le reste.
+   * Sans opts, le brut est entièrement le montant du travail.
    */
   splitPrestationAmount(
     gross: number,
-    opts?: { baseWorkFcfa: number; serviceFeeFcfa: number },
+    opts?: { baseWorkFcfa: number },
   ) {
     const rate = this.commissionRate;
-    let fee: number;
-    if (
-      opts != null &&
-      Number.isFinite(opts.baseWorkFcfa) &&
-      Number.isFinite(opts.serviceFeeFcfa)
-    ) {
-      fee = computePlatformTakePrestationFcfa(
-        opts.baseWorkFcfa,
-        opts.serviceFeeFcfa,
-        rate,
-      );
-    } else {
-      const baseWork = Math.max(
-        0,
-        gross - PRESTATION_TRAVEL_FEE_FCFA - PRESTATION_SERVICE_FEE_FCFA,
-      );
-      fee = computePlatformTakePrestationFcfa(
-        baseWork,
-        PRESTATION_SERVICE_FEE_FCFA,
-        rate,
-      );
-    }
+    const baseWork =
+      opts != null && Number.isFinite(opts.baseWorkFcfa)
+        ? Math.max(0, opts.baseWorkFcfa)
+        : Math.max(0, gross);
+    let fee = computePlatformTakePrestationFcfa(baseWork, rate);
     if (fee > gross) {
       fee = Math.round(gross * 100) / 100;
     }

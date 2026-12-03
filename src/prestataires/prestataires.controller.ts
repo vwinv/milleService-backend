@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Body,
   Param,
   Query,
@@ -21,6 +22,8 @@ import { SearchQueryDto } from "./dto/search-query.dto.js";
 import { CreateAvisDto } from "./dto/create-avis.dto.js";
 import { CreatePrestatairePhotoDto } from "./dto/create-photo.dto.js";
 import { UpdateMePrestataireDto } from "./dto/update-me.dto.js";
+import { UpsertOffrePrestationDto } from "./dto/upsert-offre-prestation.dto.js";
+import { UpdatePrixDeplacementDto } from "./dto/update-prix-deplacement.dto.js";
 import { UpdateStatutVerificationPrestataireDto } from "./dto/update-statut-verification.dto.js";
 import { UpdatePrestataireDocumentsDto } from "./dto/update-documents.dto.js";
 
@@ -91,6 +94,61 @@ export class PrestatairesController {
     return this.prestatairesService.getMyServiceIds(user.userId);
   }
 
+  /** Services du prestataire et prestations qu'il propose sous chacun. */
+  @Get("me/catalogue")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("PRESTATAIRE")
+  getMyCatalogue(@CurrentUser() user: CurrentUserPayload) {
+    return this.prestatairesService.getMyCatalogue(user.userId);
+  }
+
+  @Patch("me/services/:serviceId/prix-deplacement")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("PRESTATAIRE")
+  updatePrixDeplacement(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("serviceId") serviceId: string,
+    @Body() dto: UpdatePrixDeplacementDto,
+  ) {
+    return this.prestatairesService.updatePrixDeplacement(
+      user.userId,
+      serviceId,
+      dto.prixDeplacement,
+    );
+  }
+
+  @Post("me/services/:serviceId/prestations")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("PRESTATAIRE")
+  createOffre(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("serviceId") serviceId: string,
+    @Body() dto: UpsertOffrePrestationDto,
+  ) {
+    return this.prestatairesService.createOffre(user.userId, serviceId, dto);
+  }
+
+  @Patch("me/prestations/:offreId")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("PRESTATAIRE")
+  updateOffre(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("offreId") offreId: string,
+    @Body() dto: UpsertOffrePrestationDto,
+  ) {
+    return this.prestatairesService.updateOffre(user.userId, offreId, dto);
+  }
+
+  @Delete("me/prestations/:offreId")
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("PRESTATAIRE")
+  deleteOffre(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("offreId") offreId: string,
+  ) {
+    return this.prestatairesService.deleteOffre(user.userId, offreId);
+  }
+
   /** Mise à jour des informations de base du prestataire connecté. */
   @Patch("me")
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -121,6 +179,12 @@ export class PrestatairesController {
     @Body() dto: CreatePrestatairePhotoDto,
   ) {
     return this.prestatairesService.addPhoto(user.userId, dto);
+  }
+
+  /** Prestataires demandés le plus récemment (public, sans auth). */
+  @Get("public/recents")
+  getPublicRecents() {
+    return this.prestatairesService.getPrestatairesRecemmentDemandes();
   }
 
   /** Favoris de la semaine (public, sans auth — lat/lng requis). */

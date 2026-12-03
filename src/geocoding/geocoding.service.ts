@@ -1,13 +1,15 @@
 import { Injectable, BadRequestException, Logger } from "@nestjs/common";
 
-const GOOGLE_GEOCODING_URL = "https://maps.googleapis.com/maps/api/geocode/json";
+const GOOGLE_GEOCODING_URL =
+  "https://maps.googleapis.com/maps/api/geocode/json";
 const GOOGLE_AUTOCOMPLETE_URL =
   "https://maps.googleapis.com/maps/api/place/autocomplete/json";
 const GOOGLE_PLACE_TEXT_SEARCH_URL =
   "https://maps.googleapis.com/maps/api/place/textsearch/json";
 const GOOGLE_PLACE_DETAILS_URL =
   "https://maps.googleapis.com/maps/api/place/details/json";
-const GOOGLE_ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes";
+const GOOGLE_ROUTES_URL =
+  "https://routes.googleapis.com/directions/v2:computeRoutes";
 
 export interface AutocompleteSuggestion {
   displayName: string;
@@ -19,6 +21,12 @@ export interface AutocompleteSuggestion {
 export interface RoutePoint {
   lat: number;
   lng: number;
+}
+
+export interface ComputedRoute {
+  points: RoutePoint[];
+  distanceMeters: number | null;
+  durationSeconds: number | null;
 }
 
 @Injectable()
@@ -46,13 +54,15 @@ export class GeocodingService {
   >();
   private readonly routeCache = new Map<
     string,
-    { expiresAt: number; value: RoutePoint[] | null }
+    { expiresAt: number; value: ComputedRoute | null }
   >();
 
   private static readonly GEOCODE_TTL_MS = 30 * 60 * 1000;
   private static readonly AUTOCOMPLETE_TTL_MS = 2 * 60 * 1000;
   private static readonly PLACE_DETAILS_TTL_MS = 30 * 60 * 1000;
-  private static readonly ROUTE_TTL_MS = 60 * 1000;
+  // Réutilise un trajet proche lors des réouvertures de l'écran. Le client ne
+  // demande pas de recalcul live ; la navigation prestataire gère ses reroutes.
+  private static readonly ROUTE_TTL_MS = 10 * 60 * 1000;
 
   private get apiKey(): string {
     return (process.env.GOOGLE_MAPS_API_KEY ?? "").trim();
@@ -86,7 +96,12 @@ export class GeocodingService {
     const url = `${GOOGLE_GEOCODING_URL}?${params.toString()}`;
     const res = await fetch(url, { headers: { Accept: "application/json" } });
     if (!res.ok) {
-      this.setCache(this.geocodeCache, cacheKey, null, GeocodingService.GEOCODE_TTL_MS);
+      this.setCache(
+        this.geocodeCache,
+        cacheKey,
+        null,
+        GeocodingService.GEOCODE_TTL_MS,
+      );
       return null;
     }
 
@@ -98,13 +113,27 @@ export class GeocodingService {
       }>;
     };
     if (data.status !== "OK") {
-      this.setCache(this.geocodeCache, cacheKey, null, GeocodingService.GEOCODE_TTL_MS);
+      this.setCache(
+        this.geocodeCache,
+        cacheKey,
+        null,
+        GeocodingService.GEOCODE_TTL_MS,
+      );
       return null;
     }
     const firstResult = data.results?.[0];
     const first = firstResult?.geometry?.location;
-    if (!first || typeof first.lat !== "number" || typeof first.lng !== "number") {
-      this.setCache(this.geocodeCache, cacheKey, null, GeocodingService.GEOCODE_TTL_MS);
+    if (
+      !first ||
+      typeof first.lat !== "number" ||
+      typeof first.lng !== "number"
+    ) {
+      this.setCache(
+        this.geocodeCache,
+        cacheKey,
+        null,
+        GeocodingService.GEOCODE_TTL_MS,
+      );
       return null;
     }
     const formattedAddress = (firstResult?.formatted_address ?? "").trim();
@@ -113,7 +142,12 @@ export class GeocodingService {
       lng: first.lng,
       ...(formattedAddress ? { formattedAddress } : {}),
     };
-    this.setCache(this.geocodeCache, cacheKey, out, GeocodingService.GEOCODE_TTL_MS);
+    this.setCache(
+      this.geocodeCache,
+      cacheKey,
+      out,
+      GeocodingService.GEOCODE_TTL_MS,
+    );
     return out;
   }
 
@@ -163,7 +197,9 @@ export class GeocodingService {
       return null;
     }
 
-    const formattedAddress = (data.results?.[0]?.formatted_address ?? "").trim();
+    const formattedAddress = (
+      data.results?.[0]?.formatted_address ?? ""
+    ).trim();
     if (!formattedAddress) {
       this.setCache(
         this.reverseGeocodeCache,
@@ -282,11 +318,7 @@ export class GeocodingService {
   private async placesTextSearchSuggestions(
     query: string,
   ): Promise<AutocompleteSuggestion[]> {
-    const attempts = [
-      `${query}, Dakar, Sénégal`,
-      `${query}, Sénégal`,
-      query,
-    ];
+    const attempts = [`${query}, Dakar, Sénégal`, `${query}, Sénégal`, query];
     const seen = new Set<string>();
     const out: AutocompleteSuggestion[] = [];
 
@@ -343,11 +375,7 @@ export class GeocodingService {
   private async geocodeSearchSuggestions(
     query: string,
   ): Promise<AutocompleteSuggestion[]> {
-    const attempts = [
-      `${query}, Dakar, Sénégal`,
-      `${query}, Sénégal`,
-      query,
-    ];
+    const attempts = [`${query}, Dakar, Sénégal`, `${query}, Sénégal`, query];
     const seen = new Set<string>();
     const out: AutocompleteSuggestion[] = [];
 
@@ -406,7 +434,9 @@ export class GeocodingService {
       .filter((x): x is AutocompleteSuggestion => x !== null);
   }
 
-  async placeDetails(placeId: string): Promise<{ lat: number; lng: number } | null> {
+  async placeDetails(
+    placeId: string,
+  ): Promise<{ lat: number; lng: number } | null> {
     const id = (placeId ?? "").trim();
     if (!id || !this.hasApiKey) return null;
     return this.placeDetailsLatLng(id);
@@ -417,7 +447,7 @@ export class GeocodingService {
     fromLng: number,
     toLat: number,
     toLng: number,
-  ): Promise<RoutePoint[] | null> {
+  ): Promise<ComputedRoute | null> {
     if (!this.hasApiKey) {
       this.logger.error("computeRoute: GOOGLE_MAPS_API_KEY is missing");
       return null;
@@ -426,7 +456,7 @@ export class GeocodingService {
     const cached = this.getCache(this.routeCache, routeKey);
     if (cached !== undefined) {
       this.logger.log(
-        `computeRoute cache hit key=${routeKey} points=${cached?.length ?? 0}`,
+        `computeRoute cache hit key=${routeKey} points=${cached?.points.length ?? 0}`,
       );
       return cached;
     }
@@ -434,8 +464,12 @@ export class GeocodingService {
       `computeRoute start key=${routeKey} from=${fromLat},${fromLng} to=${toLat},${toLng}`,
     );
     const body = {
-      origin: { location: { latLng: { latitude: fromLat, longitude: fromLng } } },
-      destination: { location: { latLng: { latitude: toLat, longitude: toLng } } },
+      origin: {
+        location: { latLng: { latitude: fromLat, longitude: fromLng } },
+      },
+      destination: {
+        location: { latLng: { latitude: toLat, longitude: toLng } },
+      },
       travelMode: "DRIVE",
       routingPreference: "TRAFFIC_UNAWARE",
       polylineQuality: "OVERVIEW",
@@ -448,51 +482,102 @@ export class GeocodingService {
           "Content-Type": "application/json",
           Accept: "application/json",
           "X-Goog-Api-Key": this.apiKey,
-          "X-Goog-FieldMask": "routes.polyline.encodedPolyline",
+          "X-Goog-FieldMask":
+            "routes.polyline.encodedPolyline,routes.distanceMeters,routes.duration",
         },
         body: JSON.stringify(body),
       });
 
-      this.logger.log(`computeRoute Google status=${res.status} key=${routeKey}`);
+      this.logger.log(
+        `computeRoute Google status=${res.status} key=${routeKey}`,
+      );
 
       if (!res.ok) {
         const errorBody = await res.text();
         this.logger.error(
           `computeRoute Google error status=${res.status} key=${routeKey} body=${errorBody}`,
         );
-        this.setCache(this.routeCache, routeKey, null, GeocodingService.ROUTE_TTL_MS);
+        this.setCache(
+          this.routeCache,
+          routeKey,
+          null,
+          GeocodingService.ROUTE_TTL_MS,
+        );
         return null;
       }
 
       const data = (await res.json()) as {
-        routes?: Array<{ polyline?: { encodedPolyline?: string } }>;
+        routes?: Array<{
+          polyline?: { encodedPolyline?: string };
+          distanceMeters?: number;
+          duration?: string;
+        }>;
       };
-      const encoded = data.routes?.[0]?.polyline?.encodedPolyline;
+      const firstRoute = data.routes?.[0];
+      const encoded = firstRoute?.polyline?.encodedPolyline;
       if (!encoded) {
-        this.logger.warn(`computeRoute missing encoded polyline key=${routeKey}`);
-        this.setCache(this.routeCache, routeKey, null, GeocodingService.ROUTE_TTL_MS);
+        this.logger.warn(
+          `computeRoute missing encoded polyline key=${routeKey}`,
+        );
+        this.setCache(
+          this.routeCache,
+          routeKey,
+          null,
+          GeocodingService.ROUTE_TTL_MS,
+        );
         return null;
       }
 
       const decoded = this.decodePolyline(encoded);
-      const out = decoded.length >= 2 ? decoded : null;
+      const durationSeconds = this.googleDurationSeconds(firstRoute?.duration);
+      const out =
+        decoded.length >= 2
+          ? {
+              points: decoded,
+              distanceMeters:
+                typeof firstRoute?.distanceMeters === "number"
+                  ? firstRoute.distanceMeters
+                  : null,
+              durationSeconds,
+            }
+          : null;
       if (out == null) {
         this.logger.warn(
           `computeRoute decoded route has insufficient points count=${decoded.length} key=${routeKey}`,
         );
       } else {
-        this.logger.log(`computeRoute success points=${out.length} key=${routeKey}`);
+        this.logger.log(
+          `computeRoute success points=${out.points.length} distance=${out.distanceMeters ?? "?"}m duration=${out.durationSeconds ?? "?"}s key=${routeKey}`,
+        );
       }
-      this.setCache(this.routeCache, routeKey, out, GeocodingService.ROUTE_TTL_MS);
+      this.setCache(
+        this.routeCache,
+        routeKey,
+        out,
+        GeocodingService.ROUTE_TTL_MS,
+      );
       return out;
     } catch (error) {
       this.logger.error(
         `computeRoute exception key=${routeKey}: ${error instanceof Error ? error.message : String(error)}`,
         error instanceof Error ? error.stack : undefined,
       );
-      this.setCache(this.routeCache, routeKey, null, GeocodingService.ROUTE_TTL_MS);
+      this.setCache(
+        this.routeCache,
+        routeKey,
+        null,
+        GeocodingService.ROUTE_TTL_MS,
+      );
       return null;
     }
+  }
+
+  private googleDurationSeconds(duration: string | undefined): number | null {
+    if (!duration) return null;
+    const match = /^([0-9]+(?:\.[0-9]+)?)s$/.exec(duration.trim());
+    if (!match) return null;
+    const seconds = Number(match[1]);
+    return Number.isFinite(seconds) ? seconds : null;
   }
 
   private async placeDetailsLatLng(
@@ -549,7 +634,12 @@ export class GeocodingService {
     return out;
   }
 
-  private routeCacheKey(fromLat: number, fromLng: number, toLat: number, toLng: number): string {
+  private routeCacheKey(
+    fromLat: number,
+    fromLng: number,
+    toLat: number,
+    toLng: number,
+  ): string {
     const round = (n: number) => n.toFixed(4);
     return `${round(fromLat)},${round(fromLng)};${round(toLat)},${round(toLng)}`;
   }

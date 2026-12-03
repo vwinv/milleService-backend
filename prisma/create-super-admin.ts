@@ -40,6 +40,7 @@ async function main() {
       passwordHash,
       role: Role.ADMIN,
       emailVerified: true,
+      codeParrainage: `ADMIN${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
     },
     update: {
       passwordHash,

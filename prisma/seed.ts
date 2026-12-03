@@ -31,6 +31,14 @@ async function main() {
 
   const offres = [
     {
+      code: 'essai_gratuit',
+      libelle: 'Essai 1 mois offert',
+      description: "Premier mois offert à l'inscription",
+      prix: 0,
+      dureeMois: 1,
+      ordre: 0,
+    },
+    {
       code: 'mensuel',
       libelle: 'Mensuel',
       description: 'Abonnement 1 mois',

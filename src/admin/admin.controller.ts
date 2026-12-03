@@ -21,13 +21,18 @@ import {
   CurrentUserPayload,
 } from "../auth/decorators/current-user.decorator.js";
 import { NotificationsService } from "../notifications/notifications.service.js";
+import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
+import { AppVersionService } from "../app-version/app-version.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { metaWithdrawalAmount } from "../wallets/withdrawal-meta.util.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
 import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { AuthService } from "../auth/auth.service.js";
+import { PointsService } from "../points/points.service.js";
+import { DistributeGiftDto } from "../points/dto/distribute-gift.dto.js";
 import { RegisterDto } from "../auth/dto/register.dto.js";
 import { AdminRenouvelerAbonnementDto } from "../abonnements/dto/admin-renouveler-abonnement.dto.js";
+import { PrestatairesService } from "../prestataires/prestataires.service.js";
 import {
   normalizeSenegalMsisdn,
   samirOperatorFromWithdrawalMethod,
@@ -78,6 +83,8 @@ function statutPrestationLabelFr(statut: StatutPrestation): string {
       return "Annulée";
     case StatutPrestation.PAYEE:
       return "Payée";
+    case StatutPrestation.EXPIREE:
+      return "Expirée";
     default:
       return statut;
   }
@@ -143,11 +150,50 @@ export class AdminController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
+    private readonly retention: RetentionNotificationsService,
+    private readonly appVersion: AppVersionService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
     private readonly abonnements: AbonnementsService,
     private readonly auth: AuthService,
+    private readonly points: PointsService,
+    private readonly prestataires: PrestatairesService,
   ) {}
+
+  @Get("app-versions")
+  listAppVersions() {
+    return this.appVersion.listPolicies();
+  }
+
+  @Patch("app-versions/:platform")
+  updateAppVersion(
+    @Param("platform") platform: string,
+    @Body()
+    body: {
+      minVersion?: string;
+      latestVersion?: string;
+      minBuildNumber?: number | null;
+      storeUrl?: string | null;
+      forceMessage?: string | null;
+      softMessage?: string | null;
+      enabled?: boolean;
+    },
+  ) {
+    return this.appVersion.updatePolicy(platform, body ?? {});
+  }
+
+  @Get("points")
+  listPoints() {
+    return this.points.listBalances();
+  }
+
+  @Post("prestataires/:id/cadeaux")
+  distributeGift(
+    @Param("id") id: string,
+    @Body() dto: DistributeGiftDto,
+  ) {
+    return this.points.distributeGift(id, dto.libelle, dto.points);
+  }
 
   /**
    * KPIs dashboard admin:
@@ -1411,7 +1457,7 @@ export class AdminController {
     const actif = Boolean(body?.actif);
     const existing = await this.prisma.prestataire.findUnique({
       where: { id: prestataireId },
-      select: { id: true, statutVerification: true },
+      select: { id: true, userId: true, statutVerification: true },
     });
     if (!existing) {
       throw new BadRequestException("Prestataire introuvable");
@@ -1430,6 +1476,10 @@ export class AdminController {
       data: { actif },
       select: { id: true, actif: true },
     });
+
+    if (actif) {
+      await this.abonnements.grantEssaiGratuit(existing.userId);
+    }
 
     return { id: updated.id, actif: updated.actif };
   }
@@ -1825,10 +1875,25 @@ export class AdminController {
         ? StatutVerificationPrestataire.VERIFIE
         : StatutVerificationPrestataire.EN_ATTENTE;
 
-    await this.prisma.prestataire.update({
-      where: { id: prestataireId },
-      data: { statutVerification: nextStatus },
-    });
+    if (nextStatus === StatutVerificationPrestataire.VERIFIE) {
+      await this.prestataires.updateStatutVerification(
+        prestataireId,
+        StatutVerificationPrestataire.VERIFIE,
+      );
+    } else {
+      const prestataire = await this.prisma.prestataire.update({
+        where: { id: prestataireId },
+        data: { statutVerification: nextStatus },
+        select: { id: true, userId: true, telephone: true },
+      });
+      await this.prestataires.notifyVerificationStatusChange({
+        prestataireId: prestataire.id,
+        userId: prestataire.userId,
+        telephone: prestataire.telephone,
+        statut: StatutVerificationPrestataire.EN_ATTENTE,
+        documentProgress: true,
+      });
+    }
 
     return {
       ok: true,
@@ -1870,10 +1935,11 @@ export class AdminController {
       },
     });
 
-    await this.prisma.prestataire.update({
-      where: { id: prestataireId },
-      data: { statutVerification: StatutVerificationPrestataire.REFUSE },
-    });
+    await this.prestataires.updateStatutVerification(
+      prestataireId,
+      StatutVerificationPrestataire.REFUSE,
+      motif,
+    );
 
     return {
       ok: true,
@@ -2119,6 +2185,13 @@ export class AdminController {
         _count: { select: { prestataires: true } },
       },
     });
+    void this.retention
+      .notifyNewService(created.id, created.libelle)
+      .catch((e) =>
+        this.logger.warn(
+          `rétention new_service: ${e instanceof Error ? e.message : String(e)}`,
+        ),
+      );
     return {
       id: created.id,
       libelle: created.libelle,
@@ -2433,6 +2506,14 @@ export class AdminController {
         createdAt: true,
       },
     });
+
+    void this.retention
+      .notifyNewOffre(created.id, created.libelle)
+      .catch((e) =>
+        this.logger.warn(
+          `rétention new_offre: ${e instanceof Error ? e.message : String(e)}`,
+        ),
+      );
 
     return {
       id: created.id,

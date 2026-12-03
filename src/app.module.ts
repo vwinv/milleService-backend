@@ -1,4 +1,5 @@
 import { Module } from "@nestjs/common";
+import { ScheduleModule } from "@nestjs/schedule";
 import { AppController } from "./app.controller.js";
 import { AppService } from "./app.service.js";
 import { PrismaModule } from "./prisma/prisma.module.js";
@@ -14,9 +15,12 @@ import { AbonnementsModule } from "./abonnements/abonnements.module.js";
 import { WalletsModule } from "./wallets/wallets.module.js";
 import { AdminModule } from "./admin/admin.module.js";
 import { BetaTesteursModule } from "./beta-testeurs/beta-testeurs.module.js";
+import { PointsModule } from "./points/points.module.js";
+import { AppVersionModule } from "./app-version/app-version.module.js";
 
 @Module({
   imports: [
+    ScheduleModule.forRoot(),
     PrismaModule,
     AuthModule,
     CloudinaryModule,
@@ -30,6 +34,8 @@ import { BetaTesteursModule } from "./beta-testeurs/beta-testeurs.module.js";
     WalletsModule,
     AdminModule,
     BetaTesteursModule,
+    PointsModule,
+    AppVersionModule,
   ],
   controllers: [AppController],
   providers: [AppService],

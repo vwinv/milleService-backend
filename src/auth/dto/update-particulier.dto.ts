@@ -1,4 +1,10 @@
-import { IsOptional, IsString, IsNumber, MaxLength } from "class-validator";
+import {
+  IsEmail,
+  IsNumber,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from "class-validator";
 
 export class UpdateParticulierDto {
   @IsOptional()
@@ -12,6 +18,10 @@ export class UpdateParticulierDto {
   @IsOptional()
   @IsString()
   telephone?: string;
+
+  @IsOptional()
+  @IsEmail({}, { message: "L'email est invalide" })
+  email?: string;
 
   @IsOptional()
   @IsString()

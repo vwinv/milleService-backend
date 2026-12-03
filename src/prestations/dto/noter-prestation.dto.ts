@@ -1,4 +1,12 @@
-import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from "class-validator";
+import {
+  IsBoolean,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from "class-validator";
 
 export class NoterPrestationDto {
   @IsInt()
@@ -10,4 +18,8 @@ export class NoterPrestationDto {
   @IsString()
   @MaxLength(2000)
   commentaire?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  anonyme?: boolean;
 }

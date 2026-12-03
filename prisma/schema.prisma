@@ -28,13 +28,26 @@ model User {
   role         Role
   emailVerified Boolean @default(false) @map("email_verified")
   fcmToken     String?  @map("fcm_token") @db.Text
-  createdAt    DateTime @default(now()) @map("created_at")
-  updatedAt    DateTime @updatedAt @map("updated_at")
+  /// Dernière activité significative (ouverture app, demande, etc.) — ancre des relances inactivité.
+  lastActiveAt DateTime? @map("last_active_at")
+  /// Opt-out des push marketing / rétention (les transactionnelles restent envoyées).
+  marketingPushEnabled Boolean @default(true) @map("marketing_push_enabled")
+  codeParrainage String   @unique @map("code_parrainage")
+  parraineParId  String?  @map("parraine_par_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
 
-  particulier   Particulier?
-  prestataire   Prestataire?
-  notifications Notification[]
+  particulier    Particulier?
+  prestataire    Prestataire?
+  notifications  Notification[]
+  campaignSends  NotificationCampaignSend[]
+  serviceBrowseEvents ServiceBrowseEvent[]
+  parrainePar    User?           @relation("Parrainages", fields: [parraineParId], references: [id], onDelete: SetNull)
+  filleuls       User[]          @relation("Parrainages")
+  pointMovements PointMovement[]
 
+  @@index([parraineParId])
+  @@index([lastActiveAt])
   @@map("users")
 }
 
@@ -59,14 +72,31 @@ model Particulier {
   longitude Decimal? @db.Decimal(10, 7)
   avatarUrl String?  @map("avatar_url")
   statut    ParticulierStatut @default(ACTIF) @map("statut")
+  points    Int      @default(0)
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
   user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   prestations Prestation[]
   avis        AvisPrestataire[]
+  adresses    AdresseEnregistree[]
 
   @@map("particuliers")
+}
+
+model AdresseEnregistree {
+  id            String   @id @default(cuid())
+  particulierId String   @map("particulier_id")
+  libelle       String   @db.Text
+  latitude      Decimal? @db.Decimal(10, 7)
+  longitude     Decimal? @db.Decimal(10, 7)
+  principale    Boolean  @default(false)
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  particulier Particulier @relation(fields: [particulierId], references: [id], onDelete: Cascade)
+
+  @@index([particulierId])
+  @@map("adresses_enregistrees")
 }
 
 model Prestataire {
@@ -76,12 +106,18 @@ model Prestataire {
   telephone          String?
   adresse            String?  @db.Text
   bio                String?  @db.Text
+  /// Nombre d'années d'expérience déclaré par le prestataire.
+  anneesExperience   Int?     @map("annees_experience")
   avatarUrl          String?  @map("avatar_url")
   zoneIntervention   String[] @map("zone_intervention") // ex: ["75001", "75002", "92"] ou villes
   latitude           Decimal? @db.Decimal(10, 7)
   longitude          Decimal? @db.Decimal(10, 7)
+  /// Compte activé (admin / validation). Ne pas confondre avec [disponible].
   actif              Boolean  @default(true)
+  /// Reçoit des demandes (toggle app). Indépendant de [actif].
+  disponible         Boolean  @default(true)
   statutVerification StatutVerificationPrestataire @default(NON_VERIFIE) @map("statut_verification")
+  points             Int      @default(0)
   createdAt          DateTime @default(now()) @map("created_at")
   updatedAt          DateTime @updatedAt @map("updated_at")
 
@@ -240,8 +276,42 @@ model Service {
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   prestataires PrestataireService[]
+  catalogue    CataloguePrestation[]
 
   @@map("services")
+}
+
+/// Tâches d'un métier, sans prix. Chaque prestataire fixe le sien sur OffrePrestation.
+model CataloguePrestation {
+  id        String   @id @default(cuid())
+  serviceId String   @map("service_id")
+  libelle   String
+  ordre     Int      @default(0)
+  actif     Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  service      Service                         @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  offres       OffrePrestation[]
+  traductions  CataloguePrestationTraduction[]
+
+  @@unique([serviceId, libelle])
+  @@index([serviceId, ordre])
+  @@map("catalogue_prestations")
+}
+
+/// Libellé d'une tâche du catalogue dans une langue de l'application.
+model CataloguePrestationTraduction {
+  id                    String @id @default(cuid())
+  cataloguePrestationId String @map("catalogue_prestation_id")
+  locale                String
+  libelle               String
+
+  cataloguePrestation CataloguePrestation @relation(fields: [cataloguePrestationId], references: [id], onDelete: Cascade)
+
+  @@unique([cataloguePrestationId, locale])
+  @@index([locale])
+  @@map("catalogue_prestation_traductions")
 }
 
 // Services proposés par un prestataire (tarif, durée, etc.)
@@ -251,6 +321,8 @@ model PrestataireService {
   serviceId      String   @map("service_id")
   /// Ancien tarif par prestataire ; la facturation utilise surtout `Service.tarifs` (admin).
   tarifHoraire   Decimal? @map("tarif_horaire") @db.Decimal(10, 2)
+  /// Prix du déplacement pour ce métier (FCFA), avant les prestations ajoutées.
+  prixDeplacement Decimal? @map("prix_deplacement") @db.Decimal(10, 2)
   dureeDefautMin Int?     @map("duree_defaut_min") // durée par défaut en minutes
   description    String?  @db.Text
   actif          Boolean  @default(true)
@@ -260,9 +332,33 @@ model PrestataireService {
   prestataire Prestataire @relation(fields: [prestataireId], references: [id], onDelete: Cascade)
   service     Service    @relation(fields: [serviceId], references: [id], onDelete: Cascade)
   prestations Prestation[]
+  offres      OffrePrestation[]
 
   @@unique([prestataireId, serviceId])
   @@map("prestataire_services")
+}
+
+/// Prix d'une prestation pour un prestataire. `cataloguePrestationId` relie le tarif à une tâche du métier.
+model OffrePrestation {
+  id                    String   @id @default(cuid())
+  prestataireServiceId  String   @map("prestataire_service_id")
+  cataloguePrestationId String?  @map("catalogue_prestation_id")
+  libelle               String
+  description           String?  @db.Text
+  prix                  Decimal? @db.Decimal(10, 2)
+  actif                 Boolean  @default(true)
+  ordre                 Int      @default(0)
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  prestataireService  PrestataireService   @relation(fields: [prestataireServiceId], references: [id], onDelete: Cascade)
+  cataloguePrestation CataloguePrestation? @relation(fields: [cataloguePrestationId], references: [id], onDelete: SetNull)
+  lignes              DemandePrestation[]
+
+  @@unique([prestataireServiceId, cataloguePrestationId])
+  @@index([prestataireServiceId, ordre])
+  @@index([cataloguePrestationId])
+  @@map("offre_prestations")
 }
 
 // =============================================================================
@@ -277,6 +373,7 @@ enum StatutPrestation {
   TERMINEE    // terminée par le prestataire, en attente de paiement
   ANNULEE
   PAYEE       // payée par le particulier (prestataire notifié)
+  EXPIREE     // aucune réponse prestataire sous 1 h
 }
 
 // =============================================================================
@@ -395,6 +492,8 @@ model Prestation {
   completedAt          DateTime?         @map("completed_at")
   /// PARTICULIER ou PRESTATAIRE, renseigné quand le statut passe à ANNULEE.
   annulePar            Role?             @map("annule_par")
+  pointsUtilises       Int               @default(0) @map("points_utilises")
+  reductionPointsFcfa  Int               @default(0) @map("reduction_points_fcfa")
   createdAt            DateTime          @default(now()) @map("created_at")
   updatedAt            DateTime          @updatedAt @map("updated_at")
 
@@ -402,12 +501,60 @@ model Prestation {
   prestataire       Prestataire        @relation(fields: [prestataireId], references: [id], onDelete: Cascade)
   prestataireService PrestataireService @relation(fields: [prestataireServiceId], references: [id], onDelete: Restrict)
   walletTransactions WalletTransaction[]
+  pointMovements     PointMovement[]
+  lignes             DemandePrestation[]
   avis               AvisPrestataire?
 
   @@index([particulierId])
   @@index([prestataireId])
   @@index([statut])
   @@map("prestations")
+}
+
+/// Prestations choisies par le client dans une demande.
+model DemandePrestation {
+  id                String   @id @default(cuid())
+  prestationId      String   @map("prestation_id")
+  offrePrestationId String   @map("offre_prestation_id")
+  libelle           String
+  prix              Decimal? @db.Decimal(10, 2)
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  prestation      Prestation      @relation(fields: [prestationId], references: [id], onDelete: Cascade)
+  offrePrestation OffrePrestation @relation(fields: [offrePrestationId], references: [id], onDelete: Restrict)
+
+  @@unique([prestationId, offrePrestationId])
+  @@index([offrePrestationId])
+  @@map("demande_prestations")
+}
+
+// =============================================================================
+// POINTS DE FIDÉLITÉ ET PARRAINAGE
+// =============================================================================
+
+enum PointMovementType {
+  PARRAINAGE
+  PRESTATION
+  PAIEMENT
+  CADEAU
+}
+
+model PointMovement {
+  id            String            @id @default(cuid())
+  userId        String            @map("user_id")
+  points        Int
+  type          PointMovementType
+  reference     String            @unique
+  libelle       String
+  prestationId  String?           @map("prestation_id")
+  createdAt     DateTime          @default(now()) @map("created_at")
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prestation Prestation? @relation(fields: [prestationId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([prestationId])
+  @@map("point_movements")
 }
 
 // =============================================================================
@@ -431,6 +578,41 @@ model Notification {
   @@map("notifications")
 }
 
+/// Journal d'envoi des campagnes rétention / marketing (idempotence + anti-doublon).
+model NotificationCampaignSend {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  /// Clé stable : welcome, no_demande_24h, inactivity_j3, new_offre:{id}, etc.
+  campaignKey String   @map("campaign_key")
+  /// sent | skipped | cancelled
+  status      String   @default("sent")
+  meta        Json?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, campaignKey])
+  @@index([userId, createdAt])
+  @@index([campaignKey, createdAt])
+  @@map("notification_campaign_sends")
+}
+
+/// Consultation d'un service sans demande — déclenche une relance quelques heures après.
+model ServiceBrowseEvent {
+  id                    String    @id @default(cuid())
+  userId                String    @map("user_id")
+  serviceId             String?   @map("service_id")
+  cataloguePrestationId String?   @map("catalogue_prestation_id")
+  browsedAt             DateTime  @default(now()) @map("browsed_at")
+  nudgeSentAt           DateTime? @map("nudge_sent_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, browsedAt])
+  @@index([nudgeSentAt, browsedAt])
+  @@map("service_browse_events")
+}
+
 // =============================================================================
 // AVIS / NOTATION PRESTATAIRES (note sur 5 étoiles)
 // =============================================================================
@@ -442,6 +624,8 @@ model AvisPrestataire {
   prestationId   String?  @unique @map("prestation_id")
   note           Int      // 1 à 5 étoiles
   commentaire    String?  @db.Text
+  /// Si true : nom / photo masqués sur l'app et le site.
+  anonyme        Boolean  @default(false)
   createdAt      DateTime @default(now()) @map("created_at")
 
   particulier  Particulier @relation(fields: [particulierId], references: [id], onDelete: Cascade)
@@ -485,4 +669,33 @@ model SamirPaymentIntent {
   updatedAt     DateTime @updatedAt @map("updated_at")
 
   @@map("samir_payment_intents")
+}
+
+// =============================================================================
+// VERSIONS APP MOBILE (force / soft update)
+// =============================================================================
+
+enum AppPlatform {
+  IOS
+  ANDROID
+}
+
+/// Une ligne par plateforme. Les clients < minVersion doivent mettre à jour.
+model AppVersionPolicy {
+  id             String      @id @default(cuid())
+  platform       AppPlatform @unique
+  /// Version minimale acceptée (ex. 1.0.0). En dessous → mise à jour obligatoire.
+  minVersion     String      @map("min_version")
+  /// Dernière version publiée (ex. 1.2.0). En dessous (et ≥ min) → mise à jour recommandée.
+  latestVersion  String      @map("latest_version")
+  /// Build number minimum optionnel (ex. 20). Comparé si les versions marketing sont égales.
+  minBuildNumber Int?        @map("min_build_number")
+  storeUrl       String?     @map("store_url") @db.Text
+  forceMessage   String?     @map("force_message") @db.Text
+  softMessage    String?     @map("soft_message") @db.Text
+  enabled        Boolean     @default(true)
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  @@map("app_version_policies")
 }

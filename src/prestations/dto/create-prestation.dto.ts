@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsNumber, IsOptional, IsString } from "class-validator";
+import { IsArray, IsNotEmpty, IsNumber, IsOptional, IsString } from "class-validator";
 
 export class CreatePrestationDto {
   @IsNotEmpty({ message: "Le prestataire est requis" })
@@ -8,6 +8,12 @@ export class CreatePrestationDto {
   @IsNotEmpty({ message: "Le service est requis" })
   @IsString()
   prestataireServiceId: string;
+
+  /** Prestations du service choisi. Plusieurs sont possibles. */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  offrePrestationIds?: string[];
 
   @IsOptional()
   @IsString()

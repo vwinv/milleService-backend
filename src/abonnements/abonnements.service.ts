@@ -199,6 +199,38 @@ export class AbonnementsService {
   }
 
   /**
+   * Abonnement gratuit si le prestataire n'en a pas d'actif
+   * (inscription, activation / vérification admin, ou rattrapage login).
+   * Ne remplace pas un abonnement déjà valide.
+   */
+  async grantEssaiGratuit(userId: string) {
+    const current = await this.getAbonnementCourant(userId).catch(() => null);
+    if (current) return current;
+
+    const offre = await this.prisma.offre.upsert({
+      where: { code: "essai_gratuit" },
+      create: {
+        code: "essai_gratuit",
+        libelle: "Essai 1 mois offert",
+        description: "Abonnement gratuit offert à l'activation",
+        prix: 0,
+        dureeMois: 1,
+        ordre: 0,
+        actif: true,
+      },
+      update: {
+        libelle: "Essai 1 mois offert",
+        description: "Abonnement gratuit offert à l'activation",
+        prix: 0,
+        dureeMois: 1,
+        actif: true,
+      },
+    });
+
+    return this.souscrire(userId, offre.id);
+  }
+
+  /**
    * Souscription à une offre : crée un nouvel abonnement et expire l'éventuel abonnement actif.
    */
   async souscrire(userId: string, offreId: string) {
@@ -223,6 +255,7 @@ export class AbonnementsService {
         "Cette offre nécessite un paiement. Utilisez le parcours SamirPay.",
       );
     }
+    // prixFcfa === 0 : offre gratuite (essai inscription, etc.)
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);

@@ -86,13 +86,53 @@ export class GeocodingController {
       !Number.isFinite(bLat) ||
       !Number.isFinite(bLng)
     ) {
-      this.logger.warn("Invalid route coordinates received, returning empty route");
+      this.logger.warn(
+        "Invalid route coordinates received, returning empty route",
+      );
       return [];
     }
-    const points = await this.geocodingService.computeRoute(aLat, aLng, bLat, bLng);
-    this.logger.log(
-      `Route response points=${points?.length ?? 0} for ${aLat},${aLng} -> ${bLat},${bLng}`,
+    const points = await this.geocodingService.computeRoute(
+      aLat,
+      aLng,
+      bLat,
+      bLng,
     );
-    return points ?? [];
+    this.logger.log(
+      `Route response points=${points?.points.length ?? 0} for ${aLat},${aLng} -> ${bLat},${bLng}`,
+    );
+    // Compatibilité avec les versions mobiles déjà publiées.
+    return points?.points ?? [];
+  }
+
+  @Get("route-details")
+  async routeDetails(
+    @Query("fromLat") fromLat: string | undefined,
+    @Query("fromLng") fromLng: string | undefined,
+    @Query("toLat") toLat: string | undefined,
+    @Query("toLng") toLng: string | undefined,
+  ) {
+    const aLat = Number(fromLat);
+    const aLng = Number(fromLng);
+    const bLat = Number(toLat);
+    const bLng = Number(toLng);
+    if (
+      !Number.isFinite(aLat) ||
+      !Number.isFinite(aLng) ||
+      !Number.isFinite(bLat) ||
+      !Number.isFinite(bLng)
+    ) {
+      return {
+        points: [],
+        distanceMeters: null,
+        durationSeconds: null,
+      };
+    }
+    return (
+      (await this.geocodingService.computeRoute(aLat, aLng, bLat, bLng)) ?? {
+        points: [],
+        distanceMeters: null,
+        durationSeconds: null,
+      }
+    );
   }
 }

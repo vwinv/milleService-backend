@@ -13,18 +13,20 @@ import {
   TransactionType,
 } from "../../generated/prisma/client.js";
 import { NotificationsService } from "../notifications/notifications.service.js";
+import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
 import type { PayerPrestationDto } from "./dto/payer-prestation.dto.js";
 import type { SoftPayPrestationDto } from "./dto/softpay-prestation.dto.js";
 import {
-  PRESTATION_SERVICE_FEE_FCFA,
   computePrestationTotalToChargeFcfa,
-  executionHoursFromPrestationDates,
+  sumPrestationPricesFcfa,
 } from "./prestation-billing.util.js";
 import { resolveHourlyTarifForPrestation } from "./service-catalog-tarif.util.js";
 import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { YasSmsService } from "../sms/yas-sms.service.js";
+import { PointsService } from "../points/points.service.js";
+import { POINT_VALUE_FCFA } from "../points/points.constants.js";
 
 @Injectable()
 export class PrestationsService {
@@ -33,10 +35,12 @@ export class PrestationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
+    private readonly retention: RetentionNotificationsService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
     private readonly abonnements: AbonnementsService,
     private readonly sms: YasSmsService,
+    private readonly points: PointsService,
   ) {}
 
   /**
@@ -49,6 +53,7 @@ export class PrestationsService {
     dto: {
       prestataireId: string;
       prestataireServiceId: string;
+      offrePrestationIds?: string[];
       typeDeTache?: string;
       description?: string;
       imageUrl?: string;
@@ -92,6 +97,41 @@ export class PrestationsService {
       );
     }
 
+    const requestedOffreIds = [
+      ...new Set(
+        (dto.offrePrestationIds ?? [])
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0),
+      ),
+    ];
+    const offresActives = await this.prisma.offrePrestation.findMany({
+      where: { prestataireServiceId: service.id, actif: true },
+      orderBy: [{ ordre: "asc" as const }, { createdAt: "asc" as const }],
+    });
+    if (offresActives.length > 0 && requestedOffreIds.length === 0) {
+      throw new BadRequestException(
+        "Sélectionnez au moins une prestation de ce service",
+      );
+    }
+    const offres = requestedOffreIds.length
+      ? offresActives.filter((offre) => requestedOffreIds.includes(offre.id))
+      : [];
+    if (requestedOffreIds.length > 0 && offres.length !== requestedOffreIds.length) {
+      throw new BadRequestException(
+        "Une ou plusieurs prestations ne font pas partie de ce service",
+      );
+    }
+    const labels = offres
+      .map((offre) => offre.libelle.trim())
+      .filter((label) => label.length > 0);
+    if (
+      offres.some((offre) => offre.prix == null || Number(offre.prix) <= 0)
+    ) {
+      throw new BadRequestException(
+        "Chaque prestation sélectionnée doit avoir un prix",
+      );
+    }
+
     // Éviter les doublons (double clic / re-soumission) : même jour, même trio
     // particulier + prestataire + service, uniquement si une prestation est encore « ouverte ».
     // Une prestation PAYEE / REFUSEE / ANNULEE ne bloque pas une nouvelle demande.
@@ -120,7 +160,9 @@ export class PrestationsService {
       59,
       999,
     );
-    const typeDeTacheValue = dto.typeDeTache?.trim() || null;
+    const typeDeTacheValue = labels.length
+      ? labels.join(", ")
+      : dto.typeDeTache?.trim() || null;
     const existing = await this.prisma.prestation.findFirst({
       where: {
         particulierId: particulier.id,
@@ -136,6 +178,7 @@ export class PrestationsService {
           select: { nom: true, avatarUrl: true, telephone: true },
         },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (existing) {
@@ -149,7 +192,7 @@ export class PrestationsService {
         particulierId: particulier.id,
         prestataireId: prestataire.id,
         prestataireServiceId: service.id,
-        typeDeTache: dto.typeDeTache ?? null,
+        typeDeTache: typeDeTacheValue,
         description: dto.description ?? null,
         imageUrl: dto.imageUrl ?? null,
         budget: dto.budget != null ? dto.budget : null,
@@ -158,11 +201,22 @@ export class PrestationsService {
         ville: dto.ville ?? null,
         noteParticulier: dto.noteParticulier ?? null,
         statut: StatutPrestation.EN_ATTENTE,
+        lignes:
+          offres.length > 0
+            ? {
+                create: offres.map((offre) => ({
+                  offrePrestationId: offre.id,
+                  libelle: offre.libelle,
+                  prix: offre.prix,
+                })),
+              }
+            : undefined,
       },
       include: {
         particulier: { select: { prenom: true, nom: true, telephone: true } },
         prestataire: { select: { nom: true, telephone: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -172,7 +226,7 @@ export class PrestationsService {
     await Promise.all([
       this.notifications.sendToUser(prestataire.user.id, {
         title: "Nouvelle demande de prestation",
-        body: `${nomClient} vous a demandé une prestation (${service.service.libelle}).`,
+        body: `${nomClient} vous a demandé une prestation (${service.service.libelle}${labels.length ? ` : ${labels.join(", ")}` : ""}).`,
         type: "prestation_created",
         data: { prestationId: prestation.id },
       }),
@@ -180,6 +234,17 @@ export class PrestationsService {
         prestataire.telephone,
         `Mille Services: nouvelle demande de ${nomClient} pour ${service.service.libelle}. Ouvrez l'application pour repondre.`,
       ),
+      this.retention
+        .onSignificantActivity(particulierUserId, {
+          reason: "demande_created",
+        })
+        .catch((e) =>
+          this.logger.warn(
+            `rétention demande_created: ${
+              e instanceof Error ? e.message : String(e)
+            }`,
+          ),
+        ),
     ]);
 
     return this.formatPrestation(prestation);
@@ -204,6 +269,7 @@ export class PrestationsService {
         particulier: { select: { userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -227,6 +293,7 @@ export class PrestationsService {
         },
         prestataire: { select: { nom: true, telephone: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -276,6 +343,7 @@ export class PrestationsService {
         particulier: { select: { userId: true, prenom: true, nom: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -310,6 +378,7 @@ export class PrestationsService {
         particulier: { select: { userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -328,6 +397,7 @@ export class PrestationsService {
         particulier: { select: { prenom: true, nom: true, userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -381,6 +451,7 @@ export class PrestationsService {
       include: {
         prestataire: { include: { user: { select: { id: true } } } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -411,6 +482,7 @@ export class PrestationsService {
         particulier: { select: { prenom: true, nom: true, userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -450,6 +522,7 @@ export class PrestationsService {
       include: {
         particulier: { select: { userId: true, telephone: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -480,6 +553,7 @@ export class PrestationsService {
         particulier: { select: { prenom: true, nom: true, userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -508,7 +582,7 @@ export class PrestationsService {
   async noter(
     particulierUserId: string,
     prestationId: string,
-    dto: { note: number; commentaire?: string },
+    dto: { note: number; commentaire?: string; anonyme?: boolean },
   ) {
     const particulier = await this.prisma.particulier.findUnique({
       where: { userId: particulierUserId },
@@ -523,6 +597,7 @@ export class PrestationsService {
       include: {
         prestataire: { include: { user: { select: { id: true } } } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -535,6 +610,7 @@ export class PrestationsService {
     }
 
     const commentaire = dto.commentaire?.trim() || null;
+    const anonyme = dto.anonyme === true;
     const avis = await this.prisma.avisPrestataire.upsert({
       where: { prestationId },
       create: {
@@ -543,14 +619,18 @@ export class PrestationsService {
         prestationId,
         note: dto.note,
         commentaire,
+        anonyme,
       },
       update: {
         note: dto.note,
         commentaire,
+        anonyme,
       },
     });
 
-    const nomClient = `${particulier.prenom} ${particulier.nom}`.trim();
+    const nomClient = anonyme
+      ? "Un client"
+      : `${particulier.prenom} ${particulier.nom}`.trim();
     const serviceLibelle =
       prestation.prestataireService?.service?.libelle ?? "prestation";
     await this.notifications.sendToUser(prestation.prestataire.user.id, {
@@ -563,6 +643,7 @@ export class PrestationsService {
     return {
       note: avis.note,
       commentaire: avis.commentaire,
+      anonyme: avis.anonyme,
     };
   }
 
@@ -585,6 +666,7 @@ export class PrestationsService {
         particulier: { select: { userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -606,6 +688,7 @@ export class PrestationsService {
         particulier: { select: { prenom: true, nom: true, userId: true } },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
 
@@ -641,6 +724,7 @@ export class PrestationsService {
       include: {
         prestataire: { include: { user: { select: { id: true } } } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -652,10 +736,16 @@ export class PrestationsService {
       );
     }
 
-    const rawAmount = this.resolveGrossPaymentAmountFcfa(prestation, dto);
+    const rawAmount = this.resolveGrossPaymentAmountFcfa(prestation);
     if (rawAmount == null || Number.isNaN(rawAmount) || rawAmount <= 0) {
       throw new BadRequestException("Montant de la prestation introuvable");
     }
+    await this.points.reserveForPayment(
+      particulierUserId,
+      prestationId,
+      dto?.points ?? 0,
+      rawAmount,
+    );
 
     const updated = await this.settlePrestationAsPaidInternal(
       particulierUserId,
@@ -671,7 +761,11 @@ export class PrestationsService {
    * Initie un encaissement SamirPay (`initPayment`) pour une prestation terminée.
    * La confirmation se fait en interrogeant le statut SamirPay (pas d’IPN documentée).
    */
-  async initPaydunyaCheckout(particulierUserId: string, prestationId: string) {
+  async initPaydunyaCheckout(
+    particulierUserId: string,
+    prestationId: string,
+    requestedPoints = 0,
+  ) {
     if (!this.samirpay.isConfigured()) {
       throw new ServiceUnavailableException(
         "Paiement SamirPay non configuré sur le serveur",
@@ -691,6 +785,7 @@ export class PrestationsService {
       include: {
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -705,45 +800,72 @@ export class PrestationsService {
     const amount = this.resolveGrossPaymentAmountFcfa(prestation);
     if (amount == null || amount <= 0) {
       throw new BadRequestException(
-        "Montant de paiement indisponible (tarif catalogue ou durée manquant)",
+        "Montant de paiement indisponible : chaque prestation doit avoir un prix",
       );
     }
 
+    const reservation = await this.points.reserveForPayment(
+      particulierUserId,
+      prestationId,
+      requestedPoints,
+      amount,
+    );
     const serviceLibelle =
       prestation.prestataireService?.service?.libelle ?? "Prestation";
-    const orderId = `pst_${prestation.id}_${String(Date.now())}`;
+    if (reservation.amountDue <= 0) {
+      await this.settlePrestationAsPaidInternal(
+        particulierUserId,
+        prestationId,
+        amount,
+        "points",
+      );
+      return {
+        paidWithPoints: true,
+        amountFcfa: 0,
+        catalogAmountFcfa: amount,
+        pointsUtilises: reservation.points,
+        description: serviceLibelle,
+      };
+    }
 
-    this.logger.log(
-      `Paiement prestation init SamirPay prestationId=${prestationId} particulierId=${particulier.id} amountFcfa=${String(amount)} service="${serviceLibelle.slice(0, 80)}"`,
-    );
+    try {
+      const orderId = `pst_${prestation.id}_${String(Date.now())}`;
+      this.logger.log(
+        `Paiement prestation init SamirPay prestationId=${prestationId} particulierId=${particulier.id} amountFcfa=${String(reservation.amountDue)} points=${String(reservation.points)} service="${serviceLibelle.slice(0, 80)}"`,
+      );
 
-    const inv = await this.samirpay.initPayment({
-      amountFcfa: amount,
-      orderId,
-    });
-    await this.samirpay.saveIntent({
-      orderId,
-      transactionId: inv.transactionId,
-      kind: "prestation",
-      amountFcfa: amount,
-      checkoutUrl: inv.checkoutUrl,
-      meta: {
+      const inv = await this.samirpay.initPayment({
+        amountFcfa: reservation.amountDue,
+        orderId,
+      });
+      await this.samirpay.saveIntent({
+        orderId,
+        transactionId: inv.transactionId,
         kind: "prestation",
-        prestationId: prestation.id,
-        particulierId: particulier.id,
-      },
-    });
+        amountFcfa: reservation.amountDue,
+        checkoutUrl: inv.checkoutUrl,
+        meta: {
+          kind: "prestation",
+          prestationId: prestation.id,
+          particulierId: particulier.id,
+          catalogGrossFcfa: amount,
+          pointsUtilises: reservation.points,
+        },
+      });
 
-    this.logger.log(
-      `Paiement prestation init OK prestationId=${prestationId} invoiceToken=${inv.publicToken.length > 8 ? `${inv.publicToken.slice(0, 8)}…` : "[short]"}`,
-    );
-
-    return {
-      amountFcfa: amount,
-      invoiceToken: inv.publicToken,
-      checkoutUrl: inv.checkoutUrl ?? "",
-      description: serviceLibelle,
-    };
+      return {
+        paidWithPoints: false,
+        amountFcfa: reservation.amountDue,
+        catalogAmountFcfa: amount,
+        pointsUtilises: reservation.points,
+        invoiceToken: inv.publicToken,
+        checkoutUrl: inv.checkoutUrl ?? "",
+        description: serviceLibelle,
+      };
+    } catch (error) {
+      await this.points.releaseForPayment(particulierUserId, prestationId);
+      throw error;
+    }
   }
 
   /**
@@ -773,6 +895,7 @@ export class PrestationsService {
       where: { id: prestationId, particulierId: particulier.id },
       include: {
         prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
       },
     });
     if (!prestation) {
@@ -787,7 +910,7 @@ export class PrestationsService {
     const amount = this.resolveGrossPaymentAmountFcfa(prestation);
     if (amount == null || amount <= 0) {
       throw new BadRequestException(
-        "Montant de paiement indisponible (tarif catalogue ou durée manquant)",
+        "Montant de paiement indisponible : chaque prestation doit avoir un prix",
       );
     }
 
@@ -869,65 +992,59 @@ export class PrestationsService {
       return { paid: false, error: "amount_mismatch" };
     }
 
+    const catalogGross = Number(meta?.catalogGrossFcfa ?? intent.amountFcfa);
     await this.settlePrestationAsPaidInternal(
       particulierUserId,
       prestation.id,
-      paidAmount,
+      Number.isFinite(catalogGross) && catalogGross > 0
+        ? catalogGross
+        : intent.amountFcfa,
       "samirpay",
     );
     return { paid: true };
   }
 
-  /** Montant catalogue (durée × tarif + frais), aligné app mobile. */
+  async releasePointReservation(particulierUserId: string, prestationId: string) {
+    await this.points.releaseForPayment(particulierUserId, prestationId);
+    return { released: true };
+  }
+
+  /** Somme des prestations choisies. */
   private computeCatalogPaymentAmountFcfa(p: {
-    startedAt: Date | null;
-    acceptedAt: Date | null;
-    completedAt: Date | null;
-    createdAt: Date;
-    prestataireService: {
-      tarifHoraire?: unknown;
-      service?: { tarifs?: string | null } | null;
-    } | null;
+    lignes?: Array<{ prix?: unknown }> | null;
   }): number | null {
-    const tarif = resolveHourlyTarifForPrestation(p.prestataireService);
-    if (tarif == null) return null;
-    const hours = executionHoursFromPrestationDates({
-      startedAt: p.startedAt,
-      acceptedAt: p.acceptedAt,
-      completedAt: p.completedAt,
-      createdAt: p.createdAt,
-      useNowAsEndIfOpen: false,
-    });
-    return computePrestationTotalToChargeFcfa(tarif, hours);
+    const base = sumPrestationPricesFcfa((p.lignes ?? []).map((ligne) => ligne.prix));
+    if (base == null) return null;
+    return computePrestationTotalToChargeFcfa(base);
+  }
+
+  /** Montant brut à encaisser, calculé depuis les prix des prestations de la demande. */
+  private resolveGrossPaymentAmountFcfa(prestation: {
+    lignes?: Array<{ prix?: unknown }> | null;
+  }): number | null {
+    const computed = this.computeCatalogPaymentAmountFcfa(prestation);
+    if (computed != null && computed > 0) return computed;
+    return null;
   }
 
   /**
-   * Montant brut à encaisser : uniquement le catalogue (tarif × durée + frais),
-   * ou `dto.montant` si le client envoie un montant explicite.
+   * Réduction points = offre plateforme au client.
+   * Le prestataire conserve toujours son net (~65 %).
+   * Seule la commission plateforme est réduite (éventuellement à 0) ;
+   * l'excédent de réduction est absorbé par la plateforme, jamais sur le pro.
    */
-  private resolveGrossPaymentAmountFcfa(
-    prestation: {
-      prestataireService: {
-        tarifHoraire?: unknown;
-        service?: { tarifs?: string | null } | null;
-      } | null;
-      startedAt: Date | null;
-      acceptedAt: Date | null;
-      completedAt: Date | null;
-      createdAt: Date;
-    },
-    dto?: PayerPrestationDto,
-  ): number | null {
-    const fromBody =
-      dto?.montant != null && !Number.isNaN(Number(dto.montant))
-        ? Number(dto.montant)
-        : null;
-    if (fromBody != null && fromBody > 0) return fromBody;
-
-    const computed = this.computeCatalogPaymentAmountFcfa(prestation);
-    if (computed != null && computed > 0) return computed;
-
-    return null;
+  private applyPointsDiscount(
+    split: { gross: number; fee: number; net: number; rate: number },
+    discountFcfa: number,
+  ) {
+    const discount = Math.min(Math.max(0, discountFcfa), split.gross);
+    const fee = Math.max(0, Math.round((split.fee - discount) * 100) / 100);
+    const net = Math.round(split.net * 100) / 100;
+    const platformAbsorbFcfa = Math.max(
+      0,
+      Math.round((discount - split.fee) * 100) / 100,
+    );
+    return { fee, net, platformAbsorbFcfa };
   }
 
   private async settlePrestationAsPaidInternal(
@@ -938,7 +1055,8 @@ export class PrestationsService {
   ) {
     const rowForSplit = await this.prisma.prestation.findUnique({
       where: { id: prestationId },
-      include: { prestataireService: { include: { service: true } } },
+      include: { prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } } },
     });
     const splitOpts = rowForSplit
       ? this.prestationSplitCommissionOpts(rowForSplit)
@@ -966,6 +1084,7 @@ export class PrestationsService {
                 },
               },
               prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
             },
           });
           return { updated: row, didSettle: false };
@@ -976,9 +1095,21 @@ export class PrestationsService {
           );
         }
 
+        const reservation = await tx.pointMovement.findUnique({
+          where: { reference: `reserve:${prestationId}` },
+        });
+        const pointsUsed =
+          reservation && reservation.points < 0 ? -reservation.points : 0;
+        const discount = Math.min(grossAmount, pointsUsed * POINT_VALUE_FCFA);
+        const adjusted = this.applyPointsDiscount(split, discount);
+
         const p = await tx.prestation.update({
           where: { id: prestationId },
-          data: { statut: StatutPrestation.PAYEE },
+          data: {
+            statut: StatutPrestation.PAYEE,
+            pointsUtilises: pointsUsed,
+            reductionPointsFcfa: discount,
+          },
           include: {
             particulier: { select: { prenom: true, nom: true } },
             prestataire: {
@@ -988,6 +1119,7 @@ export class PrestationsService {
               },
             },
             prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
           },
         });
 
@@ -997,34 +1129,49 @@ export class PrestationsService {
           tx,
         );
 
-        await this.wallets.creditWallet({
-          tx,
-          walletId: prestWallet.id,
-          amount: split.net,
-          type: TransactionType.PRESTATION,
-          prestationId: p.id,
-          createdByUserId: particulierUserId,
-          meta: {
-            gross: split.gross,
-            fee: split.fee,
-            rate: split.rate,
-            provider: paymentSource,
-          },
-        });
+        if (adjusted.net > 0) {
+          await this.wallets.creditWallet({
+            tx,
+            walletId: prestWallet.id,
+            amount: adjusted.net,
+            type: TransactionType.PRESTATION,
+            prestationId: p.id,
+            createdByUserId: particulierUserId,
+            meta: {
+              gross: split.gross,
+              fee: adjusted.fee,
+              pointsDiscountFcfa: discount,
+              platformAbsorbFcfa: adjusted.platformAbsorbFcfa,
+              rate: split.rate,
+              provider: paymentSource,
+            },
+          });
+        }
 
-        await this.wallets.creditWallet({
-          tx,
-          walletId: generalWallet.id,
-          amount: split.fee,
-          type: TransactionType.PRESTATION,
+        // Commission plateforme uniquement si elle reste après réduction points.
+        if (adjusted.fee > 0) {
+          await this.wallets.creditWallet({
+            tx,
+            walletId: generalWallet.id,
+            amount: adjusted.fee,
+            type: TransactionType.PRESTATION,
+            prestationId: p.id,
+            createdByUserId: particulierUserId,
+            meta: {
+              gross: split.gross,
+              fee: adjusted.fee,
+              pointsDiscountFcfa: discount,
+              platformAbsorbFcfa: adjusted.platformAbsorbFcfa,
+              rate: split.rate,
+              provider: paymentSource,
+            },
+          });
+        }
+
+        await this.points.awardPrestation(tx, {
           prestationId: p.id,
-          createdByUserId: particulierUserId,
-          meta: {
-            gross: split.gross,
-            fee: split.fee,
-            rate: split.rate,
-            provider: paymentSource,
-          },
+          clientUserId: particulierUserId,
+          providerUserId: p.prestataire.user.id,
         });
 
         return { updated: p, didSettle: true };
@@ -1043,33 +1190,15 @@ export class PrestationsService {
     return updated;
   }
 
-  /** Base « travail » pour le split : tarif×durée (frais service / déplacement gérés dans le util wallet). */
+  /** Base « travail » pour le split : somme des prestations. */
   private prestationSplitCommissionOpts(p: {
-    startedAt: Date | null;
-    acceptedAt: Date | null;
-    completedAt: Date | null;
-    createdAt: Date;
-    prestataireService: {
-      tarifHoraire?: unknown;
-      service?: { tarifs?: string | null } | null;
-    } | null;
-  }):
-    | { baseWorkFcfa: number; serviceFeeFcfa: number }
-    | undefined {
-    const tarif = resolveHourlyTarifForPrestation(p.prestataireService);
-    if (tarif == null) return undefined;
-    const hours = executionHoursFromPrestationDates({
-      startedAt: p.startedAt,
-      acceptedAt: p.acceptedAt,
-      completedAt: p.completedAt,
-      createdAt: p.createdAt,
-      useNowAsEndIfOpen: false,
-    });
-    const baseWorkFcfa = tarif * hours;
-    return {
-      baseWorkFcfa,
-      serviceFeeFcfa: PRESTATION_SERVICE_FEE_FCFA,
-    };
+    lignes?: Array<{ prix?: unknown }> | null;
+  }): { baseWorkFcfa: number } | undefined {
+    const baseWorkFcfa = sumPrestationPricesFcfa(
+      (p.lignes ?? []).map((ligne) => ligne.prix),
+    );
+    if (baseWorkFcfa == null) return undefined;
+    return { baseWorkFcfa };
   }
 
   /**
@@ -1087,10 +1216,22 @@ export class PrestationsService {
         orderBy: { createdAt: "desc" },
         include: {
           prestataire: {
-            select: { nom: true, avatarUrl: true, telephone: true },
+            select: {
+              id: true,
+              nom: true,
+              avatarUrl: true,
+              telephone: true,
+              avis: { select: { note: true } },
+            },
           },
           prestataireService: { include: { service: true } },
-          avis: { select: { note: true, commentaire: true } },
+        lignes: {
+          orderBy: { createdAt: "asc" as const },
+          include: {
+            offrePrestation: { select: { cataloguePrestationId: true } },
+          },
+        },
+          avis: { select: { note: true, commentaire: true, anonyme: true } },
         },
       });
       return list.map((p) => this.formatPrestation(p));
@@ -1107,13 +1248,25 @@ export class PrestationsService {
       orderBy: { createdAt: "desc" },
         include: {
           particulier: {
-            select: { prenom: true, nom: true, telephone: true },
+            select: {
+              prenom: true,
+              nom: true,
+              telephone: true,
+              latitude: true,
+              longitude: true,
+            },
           },
           prestataireService: { include: { service: true } },
-          avis: { select: { note: true, commentaire: true } },
+          lignes: {
+            orderBy: { createdAt: "asc" as const },
+            include: {
+              offrePrestation: { select: { cataloguePrestationId: true } },
+            },
+          },
+          avis: { select: { note: true, commentaire: true, anonyme: true } },
         },
     });
-    return list.map((p) => this.formatPrestation(p));
+    return list.map((p) => this.formatPrestationWithCoords(p));
   }
 
   /**
@@ -1153,7 +1306,13 @@ export class PrestationsService {
           },
         },
         prestataireService: { include: { service: true } },
-        avis: { select: { note: true, commentaire: true } },
+        lignes: {
+          orderBy: { createdAt: "asc" },
+          include: {
+            offrePrestation: { select: { cataloguePrestationId: true } },
+          },
+        },
+        avis: { select: { note: true, commentaire: true, anonyme: true } },
       },
     });
 
@@ -1226,6 +1385,7 @@ export class PrestationsService {
       // Le tarif est sur PrestataireService ; ne pas exiger la relation Service (catalogue)
       // sinon `service` disparaît du JSON alors que `tarif_horaire` est bien en base.
       service: this.formatPrestationServicePayload(p),
+      prestations: this.formatDemandeLignes(p.lignes),
       avis: this.formatAvis(p.avis),
     };
   }
@@ -1256,24 +1416,161 @@ export class PrestationsService {
         : undefined,
       prestataire: p.prestataire
         ? {
+            id: p.prestataire.id,
             nom: p.prestataire.nom,
             telephone: p.prestataire.telephone ?? undefined,
             avatarUrl: p.prestataire.avatarUrl,
+            ...this.formatPrestataireNotes(p.prestataire.avis),
           }
         : undefined,
       service: this.formatPrestationServicePayload(p),
+      prestations: this.formatDemandeLignes(p.lignes),
       avis: this.formatAvis(p.avis),
     };
   }
 
+  private formatDemandeLignes(lignes: unknown) {
+    if (!Array.isArray(lignes)) return [];
+    return lignes.map(
+      (ligne: {
+        id: string;
+        offrePrestationId: string;
+        libelle: string;
+        prix: unknown;
+        offrePrestation?: { cataloguePrestationId?: string | null } | null;
+      }) => ({
+        id: ligne.id,
+        offrePrestationId: ligne.offrePrestationId,
+        cataloguePrestationId:
+          ligne.offrePrestation?.cataloguePrestationId ?? null,
+        libelle: ligne.libelle,
+        prix: ligne.prix != null ? Number(ligne.prix) : null,
+      }),
+    );
+  }
+
+  private formatPrestataireNotes(
+    avis: { note?: number }[] | null | undefined,
+  ) {
+    if (!Array.isArray(avis) || avis.length === 0) return {};
+    const notes = avis
+      .map((item) => item.note)
+      .filter((note): note is number => typeof note === "number");
+    if (notes.length === 0) return {};
+    const average = notes.reduce((sum, note) => sum + note, 0) / notes.length;
+    return {
+      noteMoyenne: Math.round(average * 10) / 10,
+      noteSur: 5,
+      nbAvis: notes.length,
+    };
+  }
+
   private formatAvis(
-    avis: { note?: number; commentaire?: string | null } | null | undefined,
+    avis:
+      | {
+          note?: number;
+          commentaire?: string | null;
+          anonyme?: boolean | null;
+        }
+      | null
+      | undefined,
   ) {
     if (!avis || avis.note == null) return null;
     return {
       note: avis.note,
       commentaire: avis.commentaire ?? null,
+      anonyme: avis.anonyme === true,
     };
+  }
+
+  /**
+   * Expire les demandes EN_ATTENTE sans réponse depuis 3 h :
+   * statut EXPIREE, prestataire indisponible, SMS + notif aux deux parties.
+   * Retourne le nombre de demandes traitées.
+   */
+  async expireStaleDemandes(): Promise<number> {
+    const cutoff = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    const stale = await this.prisma.prestation.findMany({
+      where: {
+        statut: StatutPrestation.EN_ATTENTE,
+        createdAt: { lte: cutoff },
+      },
+      select: {
+        id: true,
+        prestataireId: true,
+        particulier: {
+          select: {
+            userId: true,
+            telephone: true,
+            prenom: true,
+            nom: true,
+          },
+        },
+        prestataire: {
+          select: {
+            userId: true,
+            telephone: true,
+            nom: true,
+          },
+        },
+        prestataireService: {
+          select: { service: { select: { libelle: true } } },
+        },
+      },
+      take: 50,
+    });
+    if (stale.length === 0) return 0;
+
+    let expired = 0;
+    for (const row of stale) {
+      const updated = await this.prisma.prestation.updateMany({
+        where: {
+          id: row.id,
+          statut: StatutPrestation.EN_ATTENTE,
+        },
+        data: { statut: StatutPrestation.EXPIREE },
+      });
+      if (updated.count === 0) continue;
+
+      await this.prisma.prestataire.update({
+        where: { id: row.prestataireId },
+        data: { disponible: false },
+      });
+
+      const serviceLibelle =
+        row.prestataireService.service.libelle?.trim() || "prestation";
+      const clientName =
+        [row.particulier.prenom, row.particulier.nom]
+          .filter(Boolean)
+          .join(" ")
+          .trim() || "le client";
+      const prestataireName = row.prestataire.nom?.trim() || "le prestataire";
+
+      await Promise.all([
+        this.notifications.sendToUser(row.particulier.userId, {
+          title: "Demande expirée",
+          body: `Aucune réponse de ${prestataireName} sous 3 h. Votre demande (${serviceLibelle}) a expiré.`,
+          type: "prestation_expired",
+          data: { prestationId: row.id },
+        }),
+        this.notifications.sendToUser(row.prestataire.userId, {
+          title: "Demande expirée",
+          body: `Vous n'avez pas répondu à la demande de ${clientName} (${serviceLibelle}) sous 3 h. Vous êtes passé en indisponible.`,
+          type: "prestation_expired",
+          data: { prestationId: row.id },
+        }),
+        this.sms.send(
+          row.particulier.telephone,
+          `Mille Services: aucune reponse sous 3h. Votre demande (${serviceLibelle}) a expire.`,
+        ),
+        this.sms.send(
+          row.prestataire.telephone,
+          `Mille Services: demande de ${clientName} expiree (sans reponse sous 3h). Vous etes passe en indisponible.`,
+        ),
+      ]);
+      expired += 1;
+    }
+    return expired;
   }
 
   /** Message affiché au particulier si une demande ouverte existe déjà (même jour, même prestataire / service). */

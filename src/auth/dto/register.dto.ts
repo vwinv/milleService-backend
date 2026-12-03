@@ -86,6 +86,11 @@ export class RegisterDto {
   @Type(() => RegisterDocumentDto)
   documents?: RegisterDocumentDto[];
 
+  /** Code du parrain. Seul le parrain reçoit 10 points (1 000 F). */
+  @IsOptional()
+  @IsString()
+  codeParrain?: string;
+
   /** Liste des services proposés par le prestataire à l'inscription. */
   @IsOptional()
   @IsArray()

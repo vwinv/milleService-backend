@@ -306,4 +306,27 @@ export class NotificationsService {
     }
     return { updated: true };
   }
+
+  /** Indique si une campagne welcome a déjà été envoyée (ou annulée). */
+  async hasCampaignStatus(
+    userId: string,
+    campaignKey: string,
+    statuses: string[] = ["sent"],
+  ): Promise<boolean> {
+    const row = await this.prisma.notificationCampaignSend.findUnique({
+      where: { userId_campaignKey: { userId, campaignKey } },
+      select: { status: true },
+    });
+    return row != null && statuses.includes(row.status);
+  }
+
+  /** Efface un skip pour permettre un nouvel essai (ex: welcome après FCM). */
+  async clearSkippedCampaign(
+    userId: string,
+    campaignKey: string,
+  ): Promise<void> {
+    await this.prisma.notificationCampaignSend.deleteMany({
+      where: { userId, campaignKey, status: "skipped" },
+    });
+  }
 }
