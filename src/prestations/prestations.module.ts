@@ -7,6 +7,8 @@ import { PrismaModule } from "../prisma/prisma.module.js";
 import { NotificationsModule } from "../notifications/notifications.module.js";
 import { WalletsModule } from "../wallets/wallets.module.js";
 import { SamirPayModule } from "../samirpay/samirpay.module.js";
+import { StripeModule } from "../stripe/stripe.module.js";
+import { StripeWebhookController } from "../stripe/stripe.webhook.controller.js";
 import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { SmsModule } from "../sms/sms.module.js";
 import { PointsModule } from "../points/points.module.js";
@@ -17,11 +19,12 @@ import { PointsModule } from "../points/points.module.js";
     NotificationsModule,
     WalletsModule,
     SamirPayModule,
+    StripeModule,
     AbonnementsModule,
     SmsModule,
     PointsModule,
   ],
-  controllers: [PrestationsController],
+  controllers: [PrestationsController, StripeWebhookController],
   providers: [
     PrestationsService,
     PrestationsExpirationService,

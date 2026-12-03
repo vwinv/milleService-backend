@@ -16,6 +16,7 @@ import { NotificationsService } from "../notifications/notifications.service.js"
 import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
+import { StripeService } from "../stripe/stripe.service.js";
 import type { PayerPrestationDto } from "./dto/payer-prestation.dto.js";
 import type { SoftPayPrestationDto } from "./dto/softpay-prestation.dto.js";
 import {
@@ -38,6 +39,7 @@ export class PrestationsService {
     private readonly retention: RetentionNotificationsService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
+    private readonly stripe: StripeService,
     private readonly abonnements: AbonnementsService,
     private readonly sms: YasSmsService,
     private readonly points: PointsService,
@@ -59,6 +61,8 @@ export class PrestationsService {
       imageUrl?: string;
       budget?: number;
       adresse?: string;
+      latitude?: number;
+      longitude?: number;
       codePostal?: string;
       ville?: string;
       noteParticulier?: string;
@@ -197,6 +201,14 @@ export class PrestationsService {
         imageUrl: dto.imageUrl ?? null,
         budget: dto.budget != null ? dto.budget : null,
         adresse: dto.adresse ?? null,
+        latitude:
+          dto.latitude != null && Number.isFinite(dto.latitude)
+            ? dto.latitude
+            : null,
+        longitude:
+          dto.longitude != null && Number.isFinite(dto.longitude)
+            ? dto.longitude
+            : null,
         codePostal: dto.codePostal ?? null,
         ville: dto.ville ?? null,
         noteParticulier: dto.noteParticulier ?? null,
@@ -340,7 +352,9 @@ export class PrestationsService {
         startedAt: now,
       },
       include: {
-        particulier: { select: { userId: true, prenom: true, nom: true } },
+        particulier: {
+          select: { userId: true, prenom: true, nom: true, telephone: true },
+        },
         prestataire: { select: { nom: true } },
         prestataireService: { include: { service: true } },
         lignes: { orderBy: { createdAt: "asc" } },
@@ -349,12 +363,19 @@ export class PrestationsService {
 
     const serviceLibelle =
       updated.prestataireService?.service?.libelle ?? "prestation";
-    await this.notifications.sendToUser(updated.particulier.userId, {
-      title: "Le prestataire est arrivé",
-      body: `${updated.prestataire.nom} est arrivé à votre adresse pour « ${serviceLibelle} ».`,
-      type: "prestation_prestataire_arrived",
-      data: { prestationId: updated.id },
-    });
+    const prestataireNom = updated.prestataire.nom?.trim() || "Le prestataire";
+    await Promise.all([
+      this.notifications.sendToUser(updated.particulier.userId, {
+        title: "Le prestataire est arrivé",
+        body: `${prestataireNom} est arrivé à votre adresse pour « ${serviceLibelle} ».`,
+        type: "prestation_prestataire_arrived",
+        data: { prestationId: updated.id },
+      }),
+      this.sms.send(
+        updated.particulier.telephone,
+        `Mille Services: ${prestataireNom} est arrive pour ${serviceLibelle}.`,
+      ),
+    ]);
 
     return this.formatPrestation(updated);
   }
@@ -1009,6 +1030,233 @@ export class PrestationsService {
     return { released: true };
   }
 
+  /**
+   * Initie un paiement carte Stripe (PaymentIntent) pour une prestation terminée.
+   */
+  async initStripeCheckout(
+    particulierUserId: string,
+    prestationId: string,
+    requestedPoints = 0,
+    currency?: string,
+  ) {
+    if (!this.stripe.isConfigured()) {
+      throw new ServiceUnavailableException(
+        "Paiement Stripe non configuré sur le serveur",
+      );
+    }
+
+    const particulier = await this.prisma.particulier.findUnique({
+      where: { userId: particulierUserId },
+      select: { id: true, prenom: true, nom: true },
+    });
+    if (!particulier) {
+      throw new BadRequestException("Profil particulier introuvable");
+    }
+
+    const prestation = await this.prisma.prestation.findFirst({
+      where: { id: prestationId, particulierId: particulier.id },
+      include: {
+        prestataire: { select: { nom: true } },
+        prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
+      },
+    });
+    if (!prestation) {
+      throw new BadRequestException("Prestation introuvable");
+    }
+    if (prestation.statut !== StatutPrestation.TERMINEE) {
+      throw new BadRequestException(
+        "Seule une prestation terminée peut être payée en ligne",
+      );
+    }
+
+    const amount = this.resolveGrossPaymentAmountFcfa(prestation);
+    if (amount == null || amount <= 0) {
+      throw new BadRequestException(
+        "Montant de paiement indisponible : chaque prestation doit avoir un prix",
+      );
+    }
+
+    const reservation = await this.points.reserveForPayment(
+      particulierUserId,
+      prestationId,
+      requestedPoints,
+      amount,
+    );
+    const serviceLibelle =
+      prestation.prestataireService?.service?.libelle ?? "Prestation";
+    if (reservation.amountDue <= 0) {
+      await this.settlePrestationAsPaidInternal(
+        particulierUserId,
+        prestationId,
+        amount,
+        "points",
+      );
+      return {
+        paidWithPoints: true,
+        amountFcfa: 0,
+        catalogAmountFcfa: amount,
+        pointsUtilises: reservation.points,
+        description: serviceLibelle,
+      };
+    }
+
+    try {
+      const orderId = `pst_stripe_${prestation.id}_${String(Date.now())}`;
+      const inv = await this.stripe.createPrestationPaymentIntent({
+        amountFcfa: reservation.amountDue,
+        orderId,
+        description: `Mille Services — ${serviceLibelle}`,
+        currency,
+        metadata: {
+          kind: "stripe_prestation",
+          prestationId: prestation.id,
+          particulierId: particulier.id,
+          particulierUserId,
+          catalogGrossFcfa: String(amount),
+          pointsUtilises: String(reservation.points),
+        },
+      });
+
+      return {
+        paidWithPoints: false,
+        amountFcfa: reservation.amountDue,
+        catalogAmountFcfa: amount,
+        pointsUtilises: reservation.points,
+        description: serviceLibelle,
+        paymentIntentId: inv.paymentIntentId,
+        clientSecret: inv.clientSecret,
+        publishableKey: inv.publishableKey,
+        currency: inv.currency,
+        invoiceToken: inv.paymentIntentId,
+      };
+    } catch (error) {
+      await this.points.releaseForPayment(particulierUserId, prestationId);
+      throw error;
+    }
+  }
+
+  /**
+   * Confirme un PaymentIntent Stripe (polling app) et solde la prestation.
+   */
+  async syncStripePrestationPayment(
+    particulierUserId: string,
+    prestationId: string,
+    paymentIntentId: string,
+  ): Promise<{ paid: boolean; error?: string }> {
+    const prestation = await this.prisma.prestation.findFirst({
+      where: { id: prestationId, particulier: { userId: particulierUserId } },
+      select: { id: true, statut: true },
+    });
+    if (!prestation) {
+      return { paid: false, error: "prestation_not_found" };
+    }
+    if (prestation.statut === StatutPrestation.PAYEE) {
+      return { paid: true };
+    }
+
+    const intent = await this.stripe.findIntent(paymentIntentId);
+    const meta =
+      intent?.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
+        ? (intent.meta as Record<string, unknown>)
+        : null;
+    if (
+      !intent ||
+      intent.kind !== "stripe_prestation" ||
+      meta?.prestationId !== prestation.id
+    ) {
+      return { paid: false, error: "payment_not_found" };
+    }
+
+    const pi = await this.stripe.retrievePaymentIntent(
+      intent.transactionId || paymentIntentId,
+    );
+    if (pi.status !== "succeeded") {
+      return { paid: false, error: `status_${pi.status}` };
+    }
+
+    const intentCurrency = String(meta?.currency ?? this.stripe.getDefaultCurrency())
+      .trim()
+      .toLowerCase();
+    const paidStripe = pi.amount_received || pi.amount;
+    const expectedStripe =
+      Number(meta?.amountStripe) > 0
+        ? Number(meta.amountStripe)
+        : this.stripe.toStripeAmount(
+            await this.stripe.convertFromXof(
+              intent.amountFcfa,
+              intentCurrency,
+            ),
+            intentCurrency,
+          );
+    if (Math.abs(paidStripe - expectedStripe) > 1) {
+      this.logger.warn(
+        `Stripe prestation écart montant payé=${String(paidStripe)} attendu=${String(expectedStripe)} (${intentCurrency}) prestation=${prestation.id}`,
+      );
+      return { paid: false, error: "amount_mismatch" };
+    }
+
+    const catalogGross = Number(meta?.catalogGrossFcfa ?? intent.amountFcfa);
+    await this.settlePrestationAsPaidInternal(
+      particulierUserId,
+      prestation.id,
+      Number.isFinite(catalogGross) && catalogGross > 0
+        ? catalogGross
+        : intent.amountFcfa,
+      "stripe",
+    );
+    return { paid: true };
+  }
+
+  /** Webhook Stripe : solde la prestation sans JWT client. */
+  async settleStripePaymentIntentFromWebhook(
+    paymentIntentId: string,
+  ): Promise<{ settled: boolean; reason?: string }> {
+    const intent = await this.stripe.findIntent(paymentIntentId);
+    const meta =
+      intent?.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
+        ? (intent.meta as Record<string, unknown>)
+        : null;
+    if (!intent || intent.kind !== "stripe_prestation") {
+      return { settled: false, reason: "intent_not_found" };
+    }
+
+    const prestationId = String(meta?.prestationId ?? "");
+    const particulierUserId = String(meta?.particulierUserId ?? "");
+    if (!prestationId || !particulierUserId) {
+      return { settled: false, reason: "meta_incomplete" };
+    }
+
+    const prestation = await this.prisma.prestation.findUnique({
+      where: { id: prestationId },
+      select: { id: true, statut: true },
+    });
+    if (!prestation) {
+      return { settled: false, reason: "prestation_not_found" };
+    }
+    if (prestation.statut === StatutPrestation.PAYEE) {
+      return { settled: true, reason: "already_paid" };
+    }
+
+    const pi = await this.stripe.retrievePaymentIntent(
+      intent.transactionId || paymentIntentId,
+    );
+    if (pi.status !== "succeeded") {
+      return { settled: false, reason: `status_${pi.status}` };
+    }
+
+    const catalogGross = Number(meta?.catalogGrossFcfa ?? intent.amountFcfa);
+    await this.settlePrestationAsPaidInternal(
+      particulierUserId,
+      prestation.id,
+      Number.isFinite(catalogGross) && catalogGross > 0
+        ? catalogGross
+        : intent.amountFcfa,
+      "stripe",
+    );
+    return { settled: true };
+  }
+
   /** Somme des prestations choisies. */
   private computeCatalogPaymentAmountFcfa(p: {
     lignes?: Array<{ prix?: unknown }> | null;
@@ -1335,6 +1583,14 @@ export class PrestationsService {
   }
 
   private formatPrestationWithCoords(p: any) {
+    const interventionLat =
+      p.latitude != null && Number.isFinite(Number(p.latitude))
+        ? Number(p.latitude)
+        : null;
+    const interventionLng =
+      p.longitude != null && Number.isFinite(Number(p.longitude))
+        ? Number(p.longitude)
+        : null;
     return {
       id: p.id,
       statut: p.statut,
@@ -1343,6 +1599,8 @@ export class PrestationsService {
       imageUrl: p.imageUrl ?? undefined,
       budget: p.budget != null ? Number(p.budget) : undefined,
       adresse: p.adresse,
+      latitude: interventionLat,
+      longitude: interventionLng,
       codePostal: p.codePostal,
       ville: p.ville,
       noteParticulier: p.noteParticulier,
@@ -1356,14 +1614,13 @@ export class PrestationsService {
             prenom: p.particulier.prenom,
             nom: p.particulier.nom,
             telephone: p.particulier.telephone ?? undefined,
-            latitude:
-              p.particulier.latitude != null
-                ? Number(p.particulier.latitude)
-                : null,
-            longitude:
-              p.particulier.longitude != null
-                ? Number(p.particulier.longitude)
-                : null,
+            // Priorité au lieu d'intervention de la demande.
+            latitude: interventionLat ?? (p.particulier.latitude != null
+              ? Number(p.particulier.latitude)
+              : null),
+            longitude: interventionLng ?? (p.particulier.longitude != null
+              ? Number(p.particulier.longitude)
+              : null),
           }
         : undefined,
       prestataire: p.prestataire
@@ -1399,6 +1656,14 @@ export class PrestationsService {
       imageUrl: p.imageUrl ?? undefined,
       budget: p.budget != null ? Number(p.budget) : undefined,
       adresse: p.adresse,
+      latitude:
+        p.latitude != null && Number.isFinite(Number(p.latitude))
+          ? Number(p.latitude)
+          : null,
+      longitude:
+        p.longitude != null && Number.isFinite(Number(p.longitude))
+          ? Number(p.longitude)
+          : null,
       codePostal: p.codePostal,
       ville: p.ville,
       noteParticulier: p.noteParticulier,

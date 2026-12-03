@@ -14,8 +14,27 @@ export interface FcmOutgoingMessage {
   notification: { title: string; body: string };
   data: Record<string, string>;
   android: {
-    priority: string;
-    notification: { channelId: string; sound: string };
+    priority: "high" | "normal";
+    notification: {
+      channelId: string;
+      sound: string;
+      priority?: "min" | "low" | "default" | "high" | "max";
+      defaultSound?: boolean;
+      defaultVibrateTimings?: boolean;
+      visibility?: "public" | "private" | "secret";
+    };
+  };
+  /** Requis pour afficher les alertes iOS app en arrière-plan / fermée. */
+  apns?: {
+    headers?: Record<string, string>;
+    payload: {
+      aps: {
+        alert: { title: string; body: string };
+        sound?: string;
+        badge?: number;
+        "content-available"?: number;
+      };
+    };
   };
 }
 

@@ -216,4 +216,37 @@ export class PrestationsController {
       invoiceToken ?? "",
     );
   }
+
+  /** Initie un paiement carte bancaire via Stripe PaymentIntent. */
+  @Post(":id/paiement/stripe/init")
+  @UseGuards(RolesGuard)
+  @Roles("PARTICULIER")
+  initStripe(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("id") id: string,
+    @Body() dto: InitPrestationPaymentDto,
+  ) {
+    return this.prestations.initStripeCheckout(
+      user.userId,
+      id,
+      dto.points ?? 0,
+      dto.currency,
+    );
+  }
+
+  /** Confirme le PaymentIntent Stripe (polling app / repli webhook). */
+  @Get(":id/paiement/stripe/status")
+  @UseGuards(RolesGuard)
+  @Roles("PARTICULIER")
+  stripeStatus(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param("id") id: string,
+    @Query("paymentIntentId") paymentIntentId: string,
+  ) {
+    return this.prestations.syncStripePrestationPayment(
+      user.userId,
+      id,
+      paymentIntentId ?? "",
+    );
+  }
 }

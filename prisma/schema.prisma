@@ -482,6 +482,9 @@ model Prestation {
   imageUrl             String?           @map("image_url")
   budget               Decimal?          @db.Decimal(10, 2)
   adresse              String?           @db.Text
+  /// Lieu d'intervention choisi par le client (peut différer de sa position GPS).
+  latitude             Decimal?          @db.Decimal(10, 7)
+  longitude            Decimal?          @db.Decimal(10, 7)
   codePostal           String?           @map("code_postal")
   ville                String?
   noteParticulier      String?           @map("note_particulier") @db.Text
@@ -698,4 +701,19 @@ model AppVersionPolicy {
   updatedAt      DateTime    @updatedAt @map("updated_at")
 
   @@map("app_version_policies")
+}
+
+/// Taux de change configurables (singleton). Pivot ledger = XOF (FCFA).
+model AppFxRates {
+  id        String   @id @default("default")
+  /// 1 USD = xofPerUsd FCFA
+  xofPerUsd Decimal  @default(600) @map("xof_per_usd") @db.Decimal(18, 6)
+  /// 1 EUR = xofPerEur FCFA
+  xofPerEur Decimal  @default(655) @map("xof_per_eur") @db.Decimal(18, 6)
+  /// 1 USD = eurPerUsd EUR
+  eurPerUsd Decimal  @default(0.92) @map("eur_per_usd") @db.Decimal(18, 6)
+  updatedAt DateTime @updatedAt @map("updated_at")
+  updatedBy String?  @map("updated_by")
+
+  @@map("app_fx_rates")
 }

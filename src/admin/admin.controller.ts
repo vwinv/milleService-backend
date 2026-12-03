@@ -23,6 +23,7 @@ import {
 import { NotificationsService } from "../notifications/notifications.service.js";
 import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
 import { AppVersionService } from "../app-version/app-version.service.js";
+import { FxRatesService } from "../fx-rates/fx-rates.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { metaWithdrawalAmount } from "../wallets/withdrawal-meta.util.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
@@ -152,6 +153,7 @@ export class AdminController {
     private readonly notifications: NotificationsService,
     private readonly retention: RetentionNotificationsService,
     private readonly appVersion: AppVersionService,
+    private readonly fxRates: FxRatesService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
     private readonly abonnements: AbonnementsService,
@@ -180,6 +182,24 @@ export class AdminController {
     },
   ) {
     return this.appVersion.updatePolicy(platform, body ?? {});
+  }
+
+  @Get("fx-rates")
+  getFxRates() {
+    return this.fxRates.getRates(true);
+  }
+
+  @Patch("fx-rates")
+  updateFxRates(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Body()
+    body: {
+      xofPerUsd?: number;
+      xofPerEur?: number;
+      eurPerUsd?: number;
+    },
+  ) {
+    return this.fxRates.updateRates(body ?? {}, admin?.userId ?? null);
   }
 
   @Get("points")

@@ -8,6 +8,7 @@ import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { PointsModule } from "../points/points.module.js";
 import { PrestatairesModule } from "../prestataires/prestataires.module.js";
 import { AppVersionModule } from "../app-version/app-version.module.js";
+import { FxRatesModule } from "../fx-rates/fx-rates.module.js";
 import { AdminController } from "./admin.controller.js";
 
 @Module({
@@ -21,6 +22,7 @@ import { AdminController } from "./admin.controller.js";
     PointsModule,
     PrestatairesModule,
     AppVersionModule,
+    FxRatesModule,
   ],
   controllers: [AdminController],
 })

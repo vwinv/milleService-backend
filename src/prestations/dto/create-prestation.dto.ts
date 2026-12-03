@@ -1,4 +1,13 @@
-import { IsArray, IsNotEmpty, IsNumber, IsOptional, IsString } from "class-validator";
+import {
+  IsArray,
+  IsNotEmpty,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+} from "class-validator";
+import { Type } from "class-transformer";
 
 export class CreatePrestationDto {
   @IsNotEmpty({ message: "Le prestataire est requis" })
@@ -34,6 +43,21 @@ export class CreatePrestationDto {
   @IsOptional()
   @IsString()
   adresse?: string;
+
+  /** Coordonnées du lieu d'intervention (adresse saisie), pas la position live du client. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  latitude?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  longitude?: number;
 
   @IsOptional()
   @IsString()

@@ -192,18 +192,40 @@ export class NotificationsService {
         data.type = String(payload.type);
       }
 
+      const title = payload.title;
+      const body = payload.body ?? "";
       const message: FcmOutgoingMessage = {
         token: fcmToken,
         notification: {
-          title: payload.title,
-          body: payload.body ?? "",
+          title,
+          body,
         },
         data,
         android: {
+          // Sans priority high, beaucoup d'appareils retardent ou dropent
+          // la notif quand l'app est en arrière-plan / Doze.
           priority: "high",
           notification: {
             channelId: "mille_services_default",
             sound: "default",
+            priority: "high",
+            defaultSound: true,
+            defaultVibrateTimings: true,
+            visibility: "public",
+          },
+        },
+        // Sans bloc APNS, iOS n'affiche souvent rien app fermée / background.
+        apns: {
+          headers: {
+            "apns-priority": "10",
+            "apns-push-type": "alert",
+          },
+          payload: {
+            aps: {
+              alert: { title, body },
+              sound: "default",
+              badge: 1,
+            },
           },
         },
       };

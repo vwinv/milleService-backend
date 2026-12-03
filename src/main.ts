@@ -34,7 +34,8 @@ function resolveCorsOrigin(): boolean | string[] {
 }
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody requis pour vérifier la signature des webhooks Stripe.
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   app.useGlobalFilters(new HttpExceptionFilter());
   app.useGlobalInterceptors(new ResponseInterceptor());
   app.useGlobalPipes(
@@ -47,7 +48,12 @@ async function bootstrap() {
   app.enableCors({
     origin: resolveCorsOrigin(),
     methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "Accept"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Accept",
+      "Stripe-Signature",
+    ],
   });
   await app.listen(process.env.PORT ?? 3001);
 }

@@ -17,6 +17,7 @@ import { AdminModule } from "./admin/admin.module.js";
 import { BetaTesteursModule } from "./beta-testeurs/beta-testeurs.module.js";
 import { PointsModule } from "./points/points.module.js";
 import { AppVersionModule } from "./app-version/app-version.module.js";
+import { FxRatesModule } from "./fx-rates/fx-rates.module.js";
 
 @Module({
   imports: [
@@ -36,6 +37,7 @@ import { AppVersionModule } from "./app-version/app-version.module.js";
     BetaTesteursModule,
     PointsModule,
     AppVersionModule,
+    FxRatesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

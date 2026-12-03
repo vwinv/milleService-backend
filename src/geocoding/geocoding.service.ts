@@ -472,7 +472,8 @@ export class GeocodingService {
       },
       travelMode: "DRIVE",
       routingPreference: "TRAFFIC_UNAWARE",
-      polylineQuality: "OVERVIEW",
+      // HIGH_QUALITY = suivi fidèle aux rues (pas un tracé "ligne droite" overview).
+      polylineQuality: "HIGH_QUALITY",
     };
 
     try {
