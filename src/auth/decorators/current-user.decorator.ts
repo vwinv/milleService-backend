@@ -4,6 +4,8 @@ export interface CurrentUserPayload {
   userId: string;
   email: string;
   role: string;
+  isAdministrateur?: boolean;
+  displayName?: string | null;
 }
 
 export const CurrentUser = createParamDecorator(

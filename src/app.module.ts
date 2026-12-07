@@ -18,6 +18,8 @@ import { BetaTesteursModule } from "./beta-testeurs/beta-testeurs.module.js";
 import { PointsModule } from "./points/points.module.js";
 import { AppVersionModule } from "./app-version/app-version.module.js";
 import { FxRatesModule } from "./fx-rates/fx-rates.module.js";
+import { CommissionModule } from "./commission/commission.module.js";
+import { EntreprisesModule } from "./entreprises/entreprises.module.js";
 
 @Module({
   imports: [
@@ -38,6 +40,8 @@ import { FxRatesModule } from "./fx-rates/fx-rates.module.js";
     PointsModule,
     AppVersionModule,
     FxRatesModule,
+    CommissionModule,
+    EntreprisesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

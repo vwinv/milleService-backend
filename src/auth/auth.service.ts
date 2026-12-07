@@ -68,6 +68,104 @@ export class AuthService {
     }
   }
 
+  /**
+   * Un compte = un seul profil métier (particulier XOR prestataire XOR entreprise).
+   * ADMIN n’a pas de profil métier obligatoire.
+   */
+  private countMetierProfiles(user: {
+    particulier?: unknown;
+    prestataire?: unknown;
+    entreprise?: unknown;
+    superviseur?: unknown;
+  }): number {
+    return (
+      (user.particulier ? 1 : 0) +
+      (user.prestataire ? 1 : 0) +
+      (user.entreprise ? 1 : 0) +
+      (user.superviseur ? 1 : 0)
+    );
+  }
+
+  private assertExclusiveMetierProfile(user: {
+    id: string;
+    role: Role;
+    particulier?: unknown;
+    prestataire?: unknown;
+    entreprise?: unknown;
+    superviseur?: unknown;
+  }) {
+    if (user.role === Role.ADMIN) return;
+    const n = this.countMetierProfiles(user);
+    if (n > 1) {
+      throw new ConflictException(
+        "Ce compte cumule plusieurs profils (client / prestataire / entreprise). Contactez le support pour le séparer.",
+      );
+    }
+    if (user.role === Role.PARTICULIER && !user.particulier) {
+      throw new UnauthorizedException("Profil client introuvable pour ce compte.");
+    }
+    if (user.role === Role.PRESTATAIRE && !user.prestataire) {
+      throw new UnauthorizedException(
+        "Profil prestataire introuvable pour ce compte.",
+      );
+    }
+    if (user.role === Role.ENTREPRISE && !user.entreprise) {
+      throw new UnauthorizedException(
+        "Espace entreprise introuvable pour ce compte.",
+      );
+    }
+    if (user.role === Role.SUPERVISEUR && !user.superviseur) {
+      throw new UnauthorizedException(
+        "Profil superviseur introuvable pour ce compte.",
+      );
+    }
+  }
+
+  private roleMatchesExclusiveProfile(
+    role: Role,
+    user: {
+      particulier?: unknown;
+      prestataire?: unknown;
+      entreprise?: unknown;
+      superviseur?: unknown;
+    },
+  ): boolean {
+    if (role === Role.ADMIN) return true;
+    if (role === Role.PARTICULIER) {
+      return (
+        Boolean(user.particulier) &&
+        !user.prestataire &&
+        !user.entreprise &&
+        !user.superviseur
+      );
+    }
+    if (role === Role.PRESTATAIRE) {
+      return (
+        Boolean(user.prestataire) &&
+        !user.particulier &&
+        !user.entreprise &&
+        !user.superviseur
+      );
+    }
+    if (role === Role.ENTREPRISE) {
+      return (
+        Boolean(user.entreprise) &&
+        !user.particulier &&
+        !user.prestataire &&
+        !user.superviseur
+      );
+    }
+    if (role === Role.SUPERVISEUR) {
+      return (
+        Boolean(user.superviseur) &&
+        !user.particulier &&
+        !user.prestataire &&
+        !user.entreprise
+      );
+    }
+    return false;
+  }
+
   async register(dto: RegisterDto) {
     try {
       const rawEmail = dto.email?.trim();
@@ -427,11 +525,20 @@ export class AuthService {
     const telephone = dto.telephone?.trim() || undefined;
     const email = dto.email?.trim().toLowerCase() || undefined;
 
-    if (role === Role.ADMIN) {
+    if (
+      role === Role.ADMIN ||
+      role === Role.ENTREPRISE ||
+      role === Role.SUPERVISEUR
+    ) {
       if (!email) return null;
       return this.prisma.user.findUnique({
         where: { email },
-        include: { particulier: true, prestataire: true },
+        include: {
+          particulier: true,
+          prestataire: true,
+          entreprise: true,
+          superviseur: true,
+        },
       });
     }
 
@@ -467,9 +574,11 @@ export class AuthService {
     }
     if (rows.length === 0) return null;
 
+    const userId = rows[0].user_id;
+
     return this.prisma.user.findUnique({
-      where: { id: rows[0].user_id },
-      include: { particulier: true, prestataire: true },
+      where: { id: userId },
+      include: { particulier: true, prestataire: true, entreprise: true },
     });
   }
 
@@ -487,37 +596,70 @@ export class AuthService {
     }
 
     /**
-     * Un même compte peut avoir un profil particulier ET prestataire.
-     * Le rôle indiqué à la connexion (onglet app / backoffice) fixe la session :
-     * on vérifie que le profil existe, puis on aligne `users.role` pour JWT + refresh + app.
+     * Un compte = un seul profil. Le rôle demandé à la connexion doit
+     * correspondre exactement à ce profil (pas de multi-profil / switch).
      */
     let sessionUser = user;
+    this.assertExclusiveMetierProfile(sessionUser);
 
-    if (dto.role != null) {
-      if (dto.role === Role.PARTICULIER && !sessionUser.particulier) {
-        throw new UnauthorizedException(
-          "Ce compte n'a pas de profil client. Connectez-vous via l'espace professionnel ou créez un compte particulier.",
-        );
-      }
-      if (dto.role === Role.PRESTATAIRE && !sessionUser.prestataire) {
-        throw new UnauthorizedException(
-          "Ce compte n'a pas de profil professionnel. Connectez-vous via l'espace client ou créez un profil prestataire.",
-        );
-      }
-      if (dto.role === Role.ADMIN && sessionUser.role !== Role.ADMIN) {
+    if (dto.role === Role.ADMIN) {
+      if (sessionUser.role !== Role.ADMIN) {
         throw new UnauthorizedException("Accès administrateur refusé.");
       }
-      if (dto.role !== Role.ADMIN && sessionUser.role !== dto.role) {
-        await this.prisma.user.update({
-          where: { id: sessionUser.id },
-          data: { role: dto.role },
-        });
-        sessionUser = { ...sessionUser, role: dto.role };
+    } else if (!this.roleMatchesExclusiveProfile(dto.role, sessionUser)) {
+      if (dto.role === Role.PARTICULIER) {
+        throw new UnauthorizedException(
+          "Ce compte n'est pas un compte client. Connectez-vous avec le bon espace ou créez un compte particulier.",
+        );
       }
+      if (dto.role === Role.PRESTATAIRE) {
+        throw new UnauthorizedException(
+          "Ce compte n'est pas un compte prestataire. Connectez-vous avec le bon espace ou créez un compte professionnel.",
+        );
+      }
+      if (dto.role === Role.ENTREPRISE) {
+        throw new UnauthorizedException(
+          "Ce compte n'a pas d'espace entreprise. Souscrivez à une offre avec un e-mail dédié.",
+        );
+      }
+      if (dto.role === Role.SUPERVISEUR) {
+        throw new UnauthorizedException(
+          "Ce compte n'est pas un compte superviseur.",
+        );
+      }
+      throw new UnauthorizedException("Profil de connexion invalide.");
+    } else if (sessionUser.role !== dto.role) {
+      await this.prisma.user.update({
+        where: { id: sessionUser.id },
+        data: { role: dto.role },
+      });
+      sessionUser = { ...sessionUser, role: dto.role };
     }
 
     if (sessionUser.role === Role.PRESTATAIRE) {
       this.assertPrestataireMayAuthenticate(sessionUser);
+    }
+
+    if (
+      sessionUser.role === Role.ENTREPRISE &&
+      (sessionUser as { entreprise?: { actif?: boolean } | null }).entreprise &&
+      (sessionUser as { entreprise?: { actif?: boolean } | null }).entreprise
+        ?.actif === false
+    ) {
+      throw new UnauthorizedException(
+        "Votre espace entreprise est désactivé. Contactez le support.",
+      );
+    }
+
+    if (
+      sessionUser.role === Role.SUPERVISEUR &&
+      (sessionUser as { superviseur?: { actif?: boolean } | null }).superviseur &&
+      (sessionUser as { superviseur?: { actif?: boolean } | null }).superviseur
+        ?.actif === false
+    ) {
+      throw new UnauthorizedException(
+        "Votre compte superviseur est désactivé. Contactez l’administration.",
+      );
     }
 
     if (
@@ -627,11 +769,12 @@ export class AuthService {
       }
       const user = await this.prisma.user.findUnique({
         where: { id: payload.sub },
-        include: { particulier: true, prestataire: true },
+        include: { particulier: true, prestataire: true, entreprise: true },
       });
       if (!user) {
         throw new UnauthorizedException("Utilisateur introuvable");
       }
+      this.assertExclusiveMetierProfile(user);
       if (
         user.role === Role.PARTICULIER &&
         user.particulier &&
@@ -639,6 +782,11 @@ export class AuthService {
       ) {
         throw new UnauthorizedException(
           "Ce compte a été désactivé. Pour toute question, contactez le support.",
+        );
+      }
+      if (user.role === Role.ENTREPRISE && user.entreprise?.actif === false) {
+        throw new UnauthorizedException(
+          "Votre espace entreprise est désactivé. Contactez le support.",
         );
       }
       this.assertPrestataireMayAuthenticate(user);
@@ -834,188 +982,18 @@ export class AuthService {
     };
   }
 
-  /** Passe d'un compte PARTICULIER à PRESTATAIRE, en créant le profil prestataire si nécessaire. */
-  async becomePrestataire(userId: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      include: { particulier: true, prestataire: true },
-    });
-    if (!user) {
-      throw new UnauthorizedException("Utilisateur introuvable");
-    }
-    if (user.role === Role.PRESTATAIRE) {
-      throw new BadRequestException("Vous êtes déjà prestataire.");
-    }
-    const part = user.particulier as
-      | {
-          nom: string;
-          prenom: string;
-          telephone: string | null;
-          adresse: string | null;
-          latitude: unknown;
-          longitude: unknown;
-        }
-      | null
-      | undefined;
-    if (!part) {
-      throw new BadRequestException("Profil particulier introuvable");
-    }
-
-    let lat = this.toNumber(part.latitude);
-    let lng = this.toNumber(part.longitude);
-    const adresse = (part.adresse ?? "").trim();
-    if ((lat == null || lng == null) && adresse.length >= 3) {
-      try {
-        const coords =
-          await this.geocodingService.geocodeWithFallbacks(adresse);
-        if (coords) {
-          lat = coords.lat;
-          lng = coords.lng;
-        }
-      } catch {
-        // silencieux si géocodage échoue
-      }
-    }
-
-    const existingPrest = user.prestataire as
-      | { id: string; actif: boolean | null }
-      | null
-      | undefined;
-    if (!existingPrest) {
-      const nomComplet = `${part.prenom ?? ""} ${part.nom ?? ""}`.trim();
-      await this.prisma.prestataire.create({
-        data: {
-          userId: user.id,
-          nom: nomComplet.length > 0 ? nomComplet : part.nom,
-          telephone: part.telephone ?? null,
-          adresse: adresse.length > 0 ? adresse : null,
-          bio: null,
-          zoneIntervention: [],
-          latitude: lat,
-          longitude: lng,
-          actif: false,
-        },
-      });
-    } else {
-      await this.prisma.prestataire.update({
-        where: { userId: user.id },
-        data: {
-          ...(adresse.length > 0 ? { adresse } : {}),
-          ...(lat != null ? { latitude: lat } : {}),
-          ...(lng != null ? { longitude: lng } : {}),
-        },
-      });
-    }
-    const prestProfile = await this.prisma.prestataire.findUnique({
-      where: { userId: user.id },
-      select: { id: true },
-    });
-    if (prestProfile) {
-      await this.walletsService.ensurePrestataireWallet(prestProfile.id);
-    }
-
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { role: Role.PRESTATAIRE },
-    });
-
-    const updatedUser = await this.prisma.user.findUnique({
-      where: { id: user.id },
-      include: { particulier: true, prestataire: true },
-    });
-
-    const access_token = this.jwtService.sign(
-      { sub: user.id, email: user.email, role: Role.PRESTATAIRE },
-      { expiresIn: "24h" },
+  /** Conversion multi-profil désactivée : un compte = un seul profil. */
+  async becomePrestataire(_userId: string) {
+    throw new ConflictException(
+      "Impossible de convertir ce compte. Créez un compte prestataire distinct (autre e-mail / téléphone).",
     );
-    const refresh_token = this.jwtService.sign(
-      { sub: user.id, type: "refresh" },
-      { expiresIn: "7d" },
-    );
-    let abonnement: Awaited<
-      ReturnType<AbonnementsService["getAbonnementCourant"]>
-    > = null;
-    try {
-      abonnement = await this.abonnementsService.grantEssaiGratuit(user.id);
-    } catch {
-      abonnement = null;
-    }
-
-    return {
-      access_token,
-      refresh_token,
-      user: this.sanitizeUser(updatedUser!),
-      abonnement,
-    };
   }
 
-  /** Passe d'un compte PRESTATAIRE à PARTICULIER, en créant le profil particulier si nécessaire. */
-  async becomeParticulier(userId: string) {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      include: { particulier: true, prestataire: true },
-    });
-    if (!user) {
-      throw new UnauthorizedException("Utilisateur introuvable");
-    }
-    if (user.role === Role.PARTICULIER) {
-      throw new BadRequestException("Vous êtes déjà client.");
-    }
-    const prest = user.prestataire as
-      | {
-          id: string;
-          nom: string;
-          telephone: string | null;
-          latitude: unknown;
-          longitude: unknown;
-        }
-      | null
-      | undefined;
-    if (!prest) {
-      throw new BadRequestException("Profil prestataire introuvable");
-    }
-
-    const existingPart = user.particulier as { id: string } | null | undefined;
-    if (!existingPart) {
-      const nom = prest.nom ?? "Client";
-      await this.prisma.particulier.create({
-        data: {
-          userId: user.id,
-          nom,
-          prenom: "",
-          telephone: prest.telephone ?? null,
-          adresse: null,
-          latitude: this.toNumber(prest.latitude),
-          longitude: this.toNumber(prest.longitude),
-        },
-      });
-    }
-
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { role: Role.PARTICULIER },
-    });
-
-    const updatedUser = await this.prisma.user.findUnique({
-      where: { id: user.id },
-      include: { particulier: true, prestataire: true },
-    });
-
-    const access_token = this.jwtService.sign(
-      { sub: user.id, email: user.email, role: Role.PARTICULIER },
-      { expiresIn: "24h" },
+  /** Conversion multi-profil désactivée : un compte = un seul profil. */
+  async becomeParticulier(_userId: string) {
+    throw new ConflictException(
+      "Impossible de convertir ce compte. Créez un compte client distinct (autre e-mail / téléphone).",
     );
-    const refresh_token = this.jwtService.sign(
-      { sub: user.id, type: "refresh" },
-      { expiresIn: "7d" },
-    );
-
-    return {
-      access_token,
-      refresh_token,
-      user: this.sanitizeUser(updatedUser!),
-      abonnement: null,
-    };
   }
 
   /** Catalogue types de documents prestataires. */
@@ -1261,11 +1239,14 @@ export class AuthService {
     email: string;
     role: Role;
     emailVerified: boolean;
+    isAdministrateur?: boolean;
+    displayName?: string | null;
     codeParrainage?: string | null;
     createdAt: Date;
     updatedAt: Date;
     particulier?: Record<string, unknown> | null;
     prestataire?: Record<string, unknown> | null;
+    entreprise?: Record<string, unknown> | null;
   }) {
     const mapProfile = (p: Record<string, unknown> | null | undefined) => {
       if (!p) return undefined;
@@ -1284,11 +1265,23 @@ export class AuthService {
       email: user.email,
       role: user.role,
       emailVerified: user.emailVerified,
+      isAdministrateur:
+        user.role === Role.ADMIN ? Boolean(user.isAdministrateur) : false,
+      displayName: user.displayName?.trim() || null,
       codeParrainage: user.codeParrainage ?? null,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
       particulier: mapProfile(user.particulier),
       prestataire: mapProfile(user.prestataire),
+      entreprise: user.entreprise
+        ? {
+            id: String(user.entreprise.id ?? ""),
+            nom: String(user.entreprise.nom ?? ""),
+            slug: String(user.entreprise.slug ?? ""),
+            actif: Boolean(user.entreprise.actif),
+            offreId: (user.entreprise.offreId as string | null | undefined) ?? null,
+          }
+        : undefined,
     };
   }
 }

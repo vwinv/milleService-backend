@@ -1309,10 +1309,13 @@ export class PrestationsService {
     const splitOpts = rowForSplit
       ? this.prestationSplitCommissionOpts(rowForSplit)
       : undefined;
-    const split = this.wallets.splitPrestationAmount(
-      grossAmount,
-      splitOpts,
-    );
+    // Assure le cache du taux global (admin) avant le split wallet.
+    await this.wallets.refreshCommissionRate();
+    const split = this.wallets.splitPrestationAmount(grossAmount, {
+      ...splitOpts,
+      serviceCommissionRate:
+        rowForSplit?.prestataireService?.service?.commissionRate ?? null,
+    });
 
     const { updated, didSettle } = await this.prisma.$transaction(
       async (tx) => {
@@ -1377,6 +1380,30 @@ export class PrestationsService {
           tx,
         );
 
+        const settleMeta = {
+          gross: split.gross,
+          fee: adjusted.fee,
+          net: adjusted.net,
+          pointsDiscountFcfa: discount,
+          platformAbsorbFcfa: adjusted.platformAbsorbFcfa,
+          rate: split.rate,
+          provider: paymentSource,
+        };
+
+        // Brut entier → wallet général (caisse maître).
+        if (split.gross > 0) {
+          await this.wallets.creditWallet({
+            tx,
+            walletId: generalWallet.id,
+            amount: split.gross,
+            type: TransactionType.PRESTATION,
+            prestationId: p.id,
+            createdByUserId: particulierUserId,
+            meta: settleMeta,
+          });
+        }
+
+        // Part prestataire allouée (reste dans le général jusqu’au retrait).
         if (adjusted.net > 0) {
           await this.wallets.creditWallet({
             tx,
@@ -1385,34 +1412,7 @@ export class PrestationsService {
             type: TransactionType.PRESTATION,
             prestationId: p.id,
             createdByUserId: particulierUserId,
-            meta: {
-              gross: split.gross,
-              fee: adjusted.fee,
-              pointsDiscountFcfa: discount,
-              platformAbsorbFcfa: adjusted.platformAbsorbFcfa,
-              rate: split.rate,
-              provider: paymentSource,
-            },
-          });
-        }
-
-        // Commission plateforme uniquement si elle reste après réduction points.
-        if (adjusted.fee > 0) {
-          await this.wallets.creditWallet({
-            tx,
-            walletId: generalWallet.id,
-            amount: adjusted.fee,
-            type: TransactionType.PRESTATION,
-            prestationId: p.id,
-            createdByUserId: particulierUserId,
-            meta: {
-              gross: split.gross,
-              fee: adjusted.fee,
-              pointsDiscountFcfa: discount,
-              platformAbsorbFcfa: adjusted.platformAbsorbFcfa,
-              rate: split.rate,
-              provider: paymentSource,
-            },
+            meta: settleMeta,
           });
         }
 

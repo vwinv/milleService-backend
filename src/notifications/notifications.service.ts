@@ -79,7 +79,10 @@ export class NotificationsService {
         `[FCM trace] fcmToken BDD trouvé ${fcmTokenFingerprint(user.fcmToken)} → tentative sendPush`,
       );
     }
-    await this.sendPush(user.fcmToken, payload);
+    const unreadCount = await this.prisma.notification.count({
+      where: { userId, lu: false },
+    });
+    await this.sendPush(user.fcmToken, payload, unreadCount);
   }
 
   /**
@@ -89,6 +92,7 @@ export class NotificationsService {
   private async sendPush(
     fcmToken: string,
     payload: SendNotificationPayload,
+    badgeCount = 1,
   ): Promise<void> {
     if (process.env.NODE_ENV !== "test") {
       this.logger.log(
@@ -224,7 +228,7 @@ export class NotificationsService {
             aps: {
               alert: { title, body },
               sound: "default",
-              badge: 1,
+              badge: Math.max(0, badgeCount),
             },
           },
         },

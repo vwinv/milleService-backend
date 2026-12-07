@@ -260,9 +260,11 @@ export class SamirPayService {
     const collected = parseBody(res.parsed);
     const state = classify(collected, res.httpOk);
     if (!res.httpOk || state === "failed") {
-      const msg =
-        collected.messages[0] ||
-        `Initiation SamirPay refusée (HTTP ${String(res.status)})`;
+      const raw = collected.messages[0] || "";
+      const looksHtml = /<\s*html|bad gateway|502/i.test(raw) || res.status === 502;
+      const msg = looksHtml
+        ? "SamirPay est temporairement indisponible (502). Réessayez plus tard ou payez par virement bancaire."
+        : raw || `Initiation SamirPay refusée (HTTP ${String(res.status)})`;
       this.logger.warn(`SamirPay initPayment KO: ${msg.slice(0, 200)}`);
       throw new ServiceUnavailableException(msg);
     }
@@ -364,7 +366,7 @@ export class SamirPayService {
   async saveIntent(input: {
     orderId: string;
     transactionId?: string;
-    kind: "prestation" | "abonnement";
+    kind: "prestation" | "abonnement" | "facture_entreprise";
     amountFcfa: number;
     checkoutUrl?: string;
     meta: Record<string, unknown>;

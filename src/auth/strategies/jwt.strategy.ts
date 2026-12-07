@@ -35,10 +35,25 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         );
       }
     }
+    let isAdministrateur = false;
+    let displayName: string | null = null;
+    if (payload.role === Role.ADMIN) {
+      const admin = await this.prisma.user.findUnique({
+        where: { id: payload.sub },
+        select: { isAdministrateur: true, displayName: true, email: true },
+      });
+      if (!admin) {
+        throw new UnauthorizedException("Compte administrateur introuvable");
+      }
+      isAdministrateur = Boolean(admin.isAdministrateur);
+      displayName = admin.displayName?.trim() || null;
+    }
     return {
       userId: payload.sub,
       email: payload.email,
       role: payload.role,
+      isAdministrateur,
+      displayName,
     };
   }
 }

@@ -49,7 +49,11 @@ export class PointsService {
       where: { codeParrainage: code },
       select: { id: true, role: true },
     });
-    if (!sponsor || sponsor.role === Role.ADMIN) {
+    if (
+      !sponsor ||
+      sponsor.role === Role.ADMIN ||
+      sponsor.role === Role.ENTREPRISE
+    ) {
       throw new BadRequestException("Code de parrainage invalide");
     }
     return sponsor;

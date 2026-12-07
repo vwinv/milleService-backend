@@ -85,14 +85,14 @@ export class AuthController {
     return this.authService.updateParticulierProfile(user.userId, dto);
   }
 
-  /** Convertit un compte PARTICULIER en compte PRESTATAIRE (création profil prestataire si besoin). */
+  /** Désactivé : un compte = un seul profil (créez un compte distinct). */
   @Post("me/become-prestataire")
   @UseGuards(JwtAuthGuard)
   becomePrestataire(@CurrentUser() user: CurrentUserPayload) {
     return this.authService.becomePrestataire(user.userId);
   }
 
-  /** Convertit un compte PRESTATAIRE en compte PARTICULIER (création profil particulier si besoin). */
+  /** Désactivé : un compte = un seul profil (créez un compte distinct). */
   @Post("me/become-particulier")
   @UseGuards(JwtAuthGuard)
   becomeParticulier(@CurrentUser() user: CurrentUserPayload) {

@@ -19,6 +19,8 @@ enum Role {
   PARTICULIER
   PRESTATAIRE
   ADMIN
+  ENTREPRISE
+  SUPERVISEUR
 }
 
 model User {
@@ -26,6 +28,10 @@ model User {
   email        String   @unique
   passwordHash String   @map("password_hash")
   role         Role
+  /// Administrateur backoffice (seul rôle pouvant gérer les utilisateurs staff).
+  isAdministrateur Boolean @default(false) @map("is_administrateur")
+  /// Nom affiché dans le backoffice (staff / admin).
+  displayName  String?  @map("display_name")
   emailVerified Boolean @default(false) @map("email_verified")
   fcmToken     String?  @map("fcm_token") @db.Text
   /// Dernière activité significative (ouverture app, demande, etc.) — ancre des relances inactivité.
@@ -39,16 +45,42 @@ model User {
 
   particulier    Particulier?
   prestataire    Prestataire?
+  entreprise     Entreprise?
+  superviseur    Superviseur?
   notifications  Notification[]
   campaignSends  NotificationCampaignSend[]
   serviceBrowseEvents ServiceBrowseEvent[]
   parrainePar    User?           @relation("Parrainages", fields: [parraineParId], references: [id], onDelete: SetNull)
   filleuls       User[]          @relation("Parrainages")
   pointMovements PointMovement[]
+  adminActionLogs AdminActionLog[]
 
   @@index([parraineParId])
   @@index([lastActiveAt])
   @@map("users")
+}
+
+/// Journal des actions backoffice (multi-utilisateurs).
+model AdminActionLog {
+  id              String   @id @default(cuid())
+  actorUserId     String?  @map("actor_user_id")
+  actorEmail      String   @map("actor_email")
+  actorDisplayName String? @map("actor_display_name")
+  method          String
+  path            String
+  action          String
+  targetType      String?  @map("target_type")
+  targetId        String?  @map("target_id")
+  statusCode      Int?     @map("status_code")
+  meta            Json?
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([action, createdAt])
+  @@map("admin_action_logs")
 }
 
 // =============================================================================
@@ -121,15 +153,16 @@ model Prestataire {
   createdAt          DateTime @default(now()) @map("created_at")
   updatedAt          DateTime @updatedAt @map("updated_at")
 
-  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  servicesProposes   PrestataireService[]
-  prestations        Prestation[]
-  documents          PrestataireDocument[]
-  avis               AvisPrestataire[]
-  abonnements        Abonnement[]
-  photos             PrestatairePhoto[]
-  wallet             Wallet?
-  withdrawalRequests WithdrawalRequest[]
+  user                 User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  servicesProposes     PrestataireService[]
+  prestations          Prestation[]
+  documents            PrestataireDocument[]
+  avis                 AvisPrestataire[]
+  abonnements          Abonnement[]
+  photos               PrestatairePhoto[]
+  wallet               Wallet?
+  withdrawalRequests   WithdrawalRequest[]
+  entrepriseDemandes   EntrepriseDemande[]
 
   @@map("prestataires")
 }
@@ -271,12 +304,15 @@ model Service {
   description String?  @db.Text
   icone       String?  // nom ou URL de l'icône
   tarifs      String?  @db.Text // configuration générique de fourchettes de prix (ex: JSON)
+  /// Taux commission plateforme (0–1). Null = taux global `AppCommissionSettings`.
+  commissionRate Decimal? @map("commission_rate") @db.Decimal(8, 6)
   actif       Boolean  @default(true)
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
-  prestataires PrestataireService[]
-  catalogue    CataloguePrestation[]
+  prestataires         PrestataireService[]
+  catalogue            CataloguePrestation[]
+  prestatairesInternes PrestataireInterne[]
 
   @@map("services")
 }
@@ -396,6 +432,8 @@ enum TransactionType {
   ABONNEMENT
   /// Retrait manuel depuis le wallet général (back-office).
   RETRAIT_PLATEFORME
+  /// Sortie liée à un retrait prestataire (débit miroir du wallet général).
+  RETRAIT_PRESTATAIRE
 }
 
 enum WithdrawalMethod {
@@ -581,6 +619,24 @@ model Notification {
   @@map("notifications")
 }
 
+/// Campagnes SMS admin (Yas Business).
+model SmsCampaign {
+  id           String   @id @default(cuid())
+  message      String   @db.Text
+  /// TOUT | PARTICULIER | PRESTATAIRE | SELECTION
+  audience     String
+  sentCount    Int      @default(0) @map("sent_count")
+  skippedCount Int      @default(0) @map("skipped_count")
+  failedCount  Int      @default(0) @map("failed_count")
+  createdBy    String?  @map("created_by")
+  createdAt    DateTime @default(now()) @map("created_at")
+  /// Détail destinataires [{userId, role, name, phone, status}]
+  recipients   Json?
+
+  @@index([createdAt])
+  @@map("sms_campaigns")
+}
+
 /// Journal d'envoi des campagnes rétention / marketing (idempotence + anti-doublon).
 model NotificationCampaignSend {
   id          String   @id @default(cuid())
@@ -706,14 +762,306 @@ model AppVersionPolicy {
 /// Taux de change configurables (singleton). Pivot ledger = XOF (FCFA).
 model AppFxRates {
   id        String   @id @default("default")
-  /// 1 USD = xofPerUsd FCFA
+  /// 1 USD = xofPerUsd FCFA (taux appliqué)
   xofPerUsd Decimal  @default(600) @map("xof_per_usd") @db.Decimal(18, 6)
-  /// 1 EUR = xofPerEur FCFA
+  /// 1 EUR = xofPerEur FCFA (taux appliqué)
   xofPerEur Decimal  @default(655) @map("xof_per_eur") @db.Decimal(18, 6)
-  /// 1 USD = eurPerUsd EUR
+  /// 1 USD = eurPerUsd EUR (taux appliqué)
   eurPerUsd Decimal  @default(0.92) @map("eur_per_usd") @db.Decimal(18, 6)
+  /// Derniers taux marché (référentiel)
+  marketXofPerUsd Decimal? @map("market_xof_per_usd") @db.Decimal(18, 6)
+  marketXofPerEur Decimal? @map("market_xof_per_eur") @db.Decimal(18, 6)
+  marketEurPerUsd Decimal? @map("market_eur_per_usd") @db.Decimal(18, 6)
+  marketFetchedAt DateTime? @map("market_fetched_at")
+  /// true = taux appliqué suit le marché
+  useMarketXofUsd Boolean @default(true) @map("use_market_xof_usd")
+  useMarketXofEur Boolean @default(true) @map("use_market_xof_eur")
+  useMarketEurUsd Boolean @default(true) @map("use_market_eur_usd")
   updatedAt DateTime @updatedAt @map("updated_at")
   updatedBy String?  @map("updated_by")
 
   @@map("app_fx_rates")
+}
+
+/// Commission plateforme (singleton). Taux en fraction 0–1 (ex. 0.35 = 35 %).
+model AppCommissionSettings {
+  id          String   @id @default("default")
+  defaultRate Decimal  @default(0.35) @map("default_rate") @db.Decimal(8, 6)
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  updatedBy   String?  @map("updated_by")
+
+  @@map("app_commission_settings")
+}
+
+// =============================================================================
+// OFFRES & ESPACE ENTREPRISES (B2B)
+// =============================================================================
+
+model OffreEntreprise {
+  id          String   @id @default(cuid())
+  /// Code stable public (ess, pro, sur) — utilisé dans les URLs landing.
+  code        String   @unique
+  name        String
+  tag         String?
+  featured    Boolean  @default(false)
+  /// Null = sur devis.
+  price       Decimal? @db.Decimal(12, 2)
+  unit        String   @default("FCFA HT / mois")
+  description String   @db.Text
+  cta         String
+  included    Json
+  conditions  Json
+  advantages  Json
+  actif       Boolean  @default(true)
+  ordre       Int      @default(0)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  souscriptions SouscriptionEntreprise[]
+  entreprises   Entreprise[]
+
+  @@index([actif, ordre])
+  @@map("offres_entreprises")
+}
+
+model OffreEntrepriseComparaison {
+  id       String @id @default(cuid())
+  libelle  String
+  /// Valeurs alignées sur l'ordre des offres (Essentiel, Pro, Sur mesure).
+  valeurs  Json
+  ordre    Int    @default(0)
+
+  @@map("offres_entreprises_comparaison")
+}
+
+enum StatutSouscriptionEntreprise {
+  RECUE
+  EN_ETUDE
+  PROPOSITION
+  CONTRAT
+  ACTIVE
+  REFUSEE
+}
+
+model SouscriptionEntreprise {
+  id             String                       @id @default(cuid())
+  reference      String                       @unique
+  offreId        String                       @map("offre_id")
+  entrepriseNom  String                       @map("entreprise_nom")
+  secteur        String?
+  representant   String
+  fonction       String?
+  email          String
+  telephone      String
+  adresse        String?                      @db.Text
+  info           String?                      @db.Text
+  accepteContact Boolean                      @default(true) @map("accepte_contact")
+  statut         StatutSouscriptionEntreprise @default(RECUE)
+  entrepriseId   String?                      @map("entreprise_id")
+  createdAt      DateTime                     @default(now()) @map("created_at")
+  updatedAt      DateTime                     @updatedAt @map("updated_at")
+
+  offre      OffreEntreprise @relation(fields: [offreId], references: [id], onDelete: Restrict)
+  entreprise Entreprise?     @relation(fields: [entrepriseId], references: [id], onDelete: SetNull)
+
+  @@index([statut, createdAt])
+  @@index([email])
+  @@map("souscriptions_entreprises")
+}
+
+model Entreprise {
+  id           String    @id @default(cuid())
+  userId       String    @unique @map("user_id")
+  nom          String
+  /// Slug URL de l'espace (ex. mega → /espace-entreprise/mega).
+  slug         String    @unique
+  secteur      String?
+  telephone    String?
+  adresse      String?   @db.Text
+  emailContact String?   @map("email_contact")
+  representant String?
+  fonction     String?
+  offreId      String?   @map("offre_id")
+  dateDebut    DateTime? @map("date_debut") @db.Date
+  dateFin      DateTime? @map("date_fin") @db.Date
+  /// Services (nouvelles demandes) bloqués si facture mensuelle impayée après échéance.
+  servicesSuspended Boolean   @default(false) @map("services_suspended")
+  /// Dernier envoi d’alerte J-10 (fin d’abonnement).
+  remindedJ10At     DateTime? @map("reminded_j10_at")
+  actif        Boolean   @default(true)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  user          User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  offre         OffreEntreprise?         @relation(fields: [offreId], references: [id], onDelete: SetNull)
+  sites         EntrepriseSite[]
+  demandes      EntrepriseDemande[]
+  souscriptions SouscriptionEntreprise[]
+  factures      FactureEntreprise[]
+  paiements     PaiementEntreprise[]
+
+  @@index([actif])
+  @@index([dateFin])
+  @@map("entreprises")
+}
+
+enum StatutFactureEntreprise {
+  EN_ATTENTE
+  PARTIELLE
+  PAYEE
+  EN_RETARD
+  ANNULEE
+}
+
+/// Facture mensuelle d’abonnement B2B (HT + TVA 18 %).
+model FactureEntreprise {
+  id           String                  @id @default(cuid())
+  entrepriseId String                  @map("entreprise_id")
+  reference    String                  @unique
+  /// Clé période YYYY-MM (une facture / mois / entreprise).
+  periodKey    String                  @map("period_key")
+  periodLabel  String                  @map("period_label")
+  issuedAt     DateTime                @map("issued_at") @db.Date
+  dueAt        DateTime                @map("due_at") @db.Date
+  amountHt     Decimal                 @map("amount_ht") @db.Decimal(12, 2)
+  amountTva    Decimal                 @map("amount_tva") @db.Decimal(12, 2)
+  amountTtc    Decimal                 @map("amount_ttc") @db.Decimal(12, 2)
+  amountPaid   Decimal                 @default(0) @map("amount_paid") @db.Decimal(12, 2)
+  statut       StatutFactureEntreprise @default(EN_ATTENTE)
+  createdAt    DateTime                @default(now()) @map("created_at")
+  updatedAt    DateTime                @updatedAt @map("updated_at")
+
+  entreprise Entreprise           @relation(fields: [entrepriseId], references: [id], onDelete: Cascade)
+  paiements  PaiementEntreprise[]
+
+  @@unique([entrepriseId, periodKey])
+  @@index([statut, dueAt])
+  @@index([entrepriseId, statut])
+  @@map("factures_entreprises")
+}
+
+/// Historique des règlements (Stripe, Wave, etc.).
+model PaiementEntreprise {
+  id           String   @id @default(cuid())
+  entrepriseId String   @map("entreprise_id")
+  factureId    String   @map("facture_id")
+  amount       Decimal  @db.Decimal(12, 2)
+  method       String
+  reference    String   @unique
+  paidAt       DateTime @map("paid_at") @db.Date
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  entreprise Entreprise        @relation(fields: [entrepriseId], references: [id], onDelete: Cascade)
+  facture    FactureEntreprise @relation(fields: [factureId], references: [id], onDelete: Cascade)
+
+  @@index([entrepriseId, paidAt])
+  @@index([factureId])
+  @@map("paiements_entreprises")
+}
+
+model EntrepriseSite {
+  id           String   @id @default(cuid())
+  entrepriseId String   @map("entreprise_id")
+  nom          String
+  adresse      String?  @db.Text
+  ville        String?
+  contact      String?
+  telephone    String?
+  acces        String?  @db.Text
+  actif        Boolean  @default(true)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  entreprise Entreprise          @relation(fields: [entrepriseId], references: [id], onDelete: Cascade)
+  demandes   EntrepriseDemande[]
+
+  @@index([entrepriseId])
+  @@map("entreprise_sites")
+}
+
+enum StatutEntrepriseDemande {
+  EN_ATTENTE
+  EN_COURS
+  TERMINEE
+  ANNULEE
+}
+
+/// Superviseur terrain (équipe RH / affectation des demandes entreprise).
+model Superviseur {
+  id          String   @id @default(cuid())
+  userId      String?  @unique @map("user_id")
+  displayName String   @map("display_name")
+  email       String   @unique
+  telephone   String?
+  avatarUrl   String?  @map("avatar_url")
+  zones       String[] @default([])
+  actif       Boolean  @default(true)
+  startedAt   DateTime @default(now()) @map("started_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  user     User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
+  demandes EntrepriseDemande[]
+
+  @@index([actif])
+  @@map("superviseurs")
+}
+
+/// Prestataire salarié Mille Services (B2B uniquement). Pas de compte app, pas de wallet.
+model PrestataireInterne {
+  id          String   @id @default(cuid())
+  displayName String   @map("display_name")
+  telephone   String?
+  serviceId   String?  @map("service_id")
+  /// Quartier / zone d’intervention (texte libre, ex. « Mermoz - Sacré-Cœur »).
+  quartier    String?
+  avatarUrl   String?  @map("avatar_url")
+  actif       Boolean  @default(true)
+  startedAt   DateTime @default(now()) @map("started_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  service  Service?            @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  demandes EntrepriseDemande[]
+
+  @@index([actif])
+  @@index([serviceId])
+  @@map("prestataires_internes")
+}
+
+/// Demande de prestation Mille Services créée depuis l'espace entreprise.
+model EntrepriseDemande {
+  id             String                  @id @default(cuid())
+  entrepriseId   String                  @map("entreprise_id")
+  siteId         String?                 @map("site_id")
+  titre          String
+  description    String?                 @db.Text
+  serviceType    String?                 @map("service_type")
+  /// Prestations cochées (ex. Installation de clim, Dépannage). Compte pour le quota offre.
+  prestations    Json                    @default("[]")
+  statut         StatutEntrepriseDemande @default(EN_ATTENTE)
+  /// Superviseur terrain affecté (affichage admin). Null = « À affecter ».
+  superviseurNom String?                 @map("superviseur_nom")
+  superviseurId  String?                 @map("superviseur_id")
+  /// Prestataire affecté à la demande (affichage admin).
+  prestataireNom String?                 @map("prestataire_nom")
+  /// Prestataire app (marketplace) — rare sur B2B.
+  prestataireId  String?                 @map("prestataire_id")
+  /// Prestataire salarié MS affecté (équipe terrain / B2B).
+  prestataireInterneId String?           @map("prestataire_interne_id")
+  createdAt      DateTime                @default(now()) @map("created_at")
+  updatedAt      DateTime                @updatedAt @map("updated_at")
+
+  entreprise         Entreprise          @relation(fields: [entrepriseId], references: [id], onDelete: Cascade)
+  site               EntrepriseSite?     @relation(fields: [siteId], references: [id], onDelete: SetNull)
+  superviseur        Superviseur?        @relation(fields: [superviseurId], references: [id], onDelete: SetNull)
+  prestataire        Prestataire?        @relation(fields: [prestataireId], references: [id], onDelete: SetNull)
+  prestataireInterne PrestataireInterne? @relation(fields: [prestataireInterneId], references: [id], onDelete: SetNull)
+
+  @@index([entrepriseId, statut])
+  @@index([siteId])
+  @@index([prestataireId])
+  @@index([superviseurId])
+  @@index([prestataireInterneId])
+  @@map("entreprise_demandes")
 }

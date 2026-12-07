@@ -39,12 +39,15 @@ async function main() {
       email,
       passwordHash,
       role: Role.ADMIN,
+      isAdministrateur: true,
+      displayName: 'Administrateur',
       emailVerified: true,
       codeParrainage: `ADMIN${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
     },
     update: {
       passwordHash,
       role: Role.ADMIN,
+      isAdministrateur: true,
       emailVerified: true,
     },
   });
@@ -53,6 +56,7 @@ async function main() {
   console.log('  id   :', user.id);
   console.log('  email:', user.email);
   console.log('  role :', user.role);
+  console.log('  admin:', user.isAdministrateur);
   if (!process.env.SUPER_ADMIN_PASSWORD) {
     console.warn(
       '\n⚠️  Mot de passe par défaut utilisé. Définissez SUPER_ADMIN_PASSWORD dans .env puis relancez pour le changer.',

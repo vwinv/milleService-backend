@@ -31,6 +31,17 @@ export type StripePrestationInitResult = {
   orderId: string;
 };
 
+export type StripeEntrepriseFactureCheckoutResult = {
+  sessionId: string;
+  checkoutUrl: string;
+  publishableKey: string;
+  amountFcfa: number;
+  amountMajor: number;
+  currency: string;
+  orderId: string;
+  factureId: string;
+};
+
 @Injectable()
 export class StripeService {
   private readonly logger = new Logger(StripeService.name);
@@ -208,6 +219,207 @@ export class StripeService {
         OR: [{ orderId: t }, { transactionId: t }],
       },
     });
+  }
+
+  async findEntrepriseFactureIntent(token: string) {
+    const t = token.trim();
+    if (!t) return null;
+    return this.prisma.samirPaymentIntent.findFirst({
+      where: {
+        kind: "stripe_entreprise_facture",
+        OR: [{ orderId: t }, { transactionId: t }],
+      },
+    });
+  }
+
+  /**
+   * Checkout Stripe pour factures espace entreprise.
+   * - card → CB Stripe
+   * - bank_transfer → virement SEPA (customer_balance), repli carte si indisponible
+   * Montant catalogue toujours en XOF, Checkout en EUR.
+   */
+  async createEntrepriseFactureCheckout(input: {
+    amountFcfa: number;
+    factureId: string;
+    description: string;
+    successUrl: string;
+    cancelUrl: string;
+    customerEmail?: string | null;
+    method?: "card" | "bank_transfer";
+    metadata?: Record<string, string>;
+  }): Promise<StripeEntrepriseFactureCheckoutResult> {
+    const stripe = this.client();
+    if (!this.publishableKey) {
+      throw new ServiceUnavailableException(
+        "Clé publique Stripe manquante (STRIPE_PUBLISHABLE_KEY)",
+      );
+    }
+
+    const amountFcfa = Math.round(input.amountFcfa);
+    if (amountFcfa <= 0) {
+      throw new BadRequestException("Montant facture invalide");
+    }
+
+    const factureId = input.factureId.trim();
+    if (!factureId) {
+      throw new BadRequestException("Référence facture manquante");
+    }
+
+    const successUrl = input.successUrl.trim();
+    const cancelUrl = input.cancelUrl.trim();
+    if (!successUrl || !cancelUrl) {
+      throw new BadRequestException("URL de retour Stripe manquante");
+    }
+    if (!successUrl.includes("{CHECKOUT_SESSION_ID}")) {
+      throw new BadRequestException(
+        "successUrl doit contenir {CHECKOUT_SESSION_ID}",
+      );
+    }
+
+    const payMethod = input.method === "card" ? "card" : "bank_transfer";
+
+    // Stripe Checkout entreprise = EUR (CB + SEPA)
+    const currency = "eur";
+    const amountMajor = await this.convertFromXof(amountFcfa, currency);
+    const amount = this.toStripeAmount(amountMajor, currency);
+    if (amount <= 0) {
+      throw new ServiceUnavailableException("Montant Stripe invalide");
+    }
+
+    const orderId = `ent_fac_${factureId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${Date.now()}`;
+    const description = input.description.slice(0, 120) || `Facture ${factureId}`;
+    const payLabel = payMethod === "card" ? "Carte bancaire" : "Virement";
+    const metaBase = {
+      kind: "stripe_entreprise_facture",
+      factureId,
+      orderId,
+      amountFcfa: String(amountFcfa),
+      amountMajor: String(amountMajor),
+      currency,
+      method: payMethod,
+      ...(input.metadata ?? {}),
+    };
+
+    const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = [
+      {
+        quantity: 1,
+        price_data: {
+          currency,
+          unit_amount: amount,
+          product_data: {
+            name: description,
+            description: `${payLabel} Stripe · ${factureId} · ${amountFcfa} FCFA`,
+          },
+        },
+      },
+    ];
+
+    const common: Stripe.Checkout.SessionCreateParams = {
+      mode: "payment",
+      customer_email: input.customerEmail?.trim() || undefined,
+      line_items: lineItems,
+      success_url: successUrl,
+      cancel_url: cancelUrl,
+      metadata: metaBase,
+      locale: "fr",
+    };
+
+    const piMeta = {
+      kind: "stripe_entreprise_facture",
+      factureId,
+      orderId,
+      amountFcfa: String(amountFcfa),
+      method: payMethod,
+    };
+
+    let session: Stripe.Checkout.Session;
+    let usedMethod: "card" | "bank_transfer" = payMethod;
+
+    if (payMethod === "card") {
+      session = await stripe.checkout.sessions.create({
+        ...common,
+        allowed_payment_method_types: ["card"],
+        payment_intent_data: { metadata: piMeta },
+      });
+    } else {
+      try {
+        session = await stripe.checkout.sessions.create({
+          ...common,
+          customer_creation: "always",
+          allowed_payment_method_types: ["customer_balance"],
+          payment_method_options: {
+            customer_balance: {
+              funding_type: "bank_transfer",
+              bank_transfer: {
+                type: "eu_bank_transfer",
+                eu_bank_transfer: { country: "FR" },
+              },
+            },
+          },
+          payment_intent_data: { metadata: piMeta },
+        });
+      } catch (err) {
+        // Compte Stripe sans virement SEPA → repli carte.
+        this.logger.warn(
+          `Checkout virement SEPA indisponible, repli carte: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        usedMethod = "card";
+        session = await stripe.checkout.sessions.create({
+          ...common,
+          allowed_payment_method_types: ["card"],
+          payment_intent_data: {
+            metadata: { ...piMeta, method: "card", fallback: "card" },
+          },
+        });
+      }
+    }
+
+    if (!session.url) {
+      throw new ServiceUnavailableException(
+        "Stripe n'a pas renvoyé d'URL Checkout",
+      );
+    }
+
+    await this.prisma.samirPaymentIntent.create({
+      data: {
+        orderId,
+        transactionId: session.id,
+        kind: "stripe_entreprise_facture",
+        amountFcfa,
+        checkoutUrl: session.url,
+        meta: {
+          kind: "stripe_entreprise_facture",
+          sessionId: session.id,
+          factureId,
+          currency,
+          amountMajor,
+          amountStripe: amount,
+          method: usedMethod,
+          paymentStatus: session.payment_status,
+          status: session.status,
+          ...(input.metadata ?? {}),
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    this.logger.log(
+      `Stripe Checkout facture entreprise session=${session.id} facture=${factureId} method=${usedMethod} xof=${amountFcfa} → ${amount} ${currency}`,
+    );
+
+    return {
+      sessionId: session.id,
+      checkoutUrl: session.url,
+      publishableKey: this.publishableKey,
+      amountFcfa,
+      amountMajor,
+      currency,
+      orderId,
+      factureId,
+    };
+  }
+
+  async retrieveCheckoutSession(sessionId: string) {
+    return this.client().checkout.sessions.retrieve(sessionId.trim());
   }
 
   async retrievePaymentIntent(paymentIntentId: string) {

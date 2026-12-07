@@ -1,16 +1,20 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Logger,
+  NotFoundException,
   Param,
   Patch,
   Post,
   Query,
   ServiceUnavailableException,
   UseGuards,
+  UseInterceptors,
 } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard.js";
@@ -24,6 +28,8 @@ import { NotificationsService } from "../notifications/notifications.service.js"
 import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
 import { AppVersionService } from "../app-version/app-version.service.js";
 import { FxRatesService } from "../fx-rates/fx-rates.service.js";
+import { CommissionService } from "../commission/commission.service.js";
+import { YasSmsService } from "../sms/yas-sms.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { metaWithdrawalAmount } from "../wallets/withdrawal-meta.util.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
@@ -34,6 +40,10 @@ import { DistributeGiftDto } from "../points/dto/distribute-gift.dto.js";
 import { RegisterDto } from "../auth/dto/register.dto.js";
 import { AdminRenouvelerAbonnementDto } from "../abonnements/dto/admin-renouveler-abonnement.dto.js";
 import { PrestatairesService } from "../prestataires/prestataires.service.js";
+import { AdminAuditService } from "./admin-audit.service.js";
+import { AdminAuditInterceptor } from "./admin-audit.interceptor.js";
+import { SuperviseursService } from "./superviseurs.service.js";
+import { PrestatairesInternesService } from "./prestataires-internes.service.js";
 import {
   normalizeSenegalMsisdn,
   samirOperatorFromWithdrawalMethod,
@@ -45,7 +55,10 @@ import {
   Prisma,
   Role,
   StatutDocument,
+  StatutEntrepriseDemande,
+  StatutFactureEntreprise,
   StatutPrestation,
+  StatutSouscriptionEntreprise,
   StatutVerificationPrestataire,
   TransactionType,
   WalletType,
@@ -110,8 +123,9 @@ function prestataireAdminDetailSelect() {
     avatarUrl: true,
     actif: true,
     statutVerification: true,
+    points: true,
     createdAt: true,
-    user: { select: { email: true } },
+    user: { select: { email: true, codeParrainage: true } },
     avis: { select: { note: true } },
     wallet: { select: { balance: true } },
     servicesProposes: {
@@ -145,6 +159,7 @@ function prestataireAdminDetailSelect() {
 @Controller("admin")
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles("ADMIN")
+@UseInterceptors(AdminAuditInterceptor)
 export class AdminController {
   private readonly logger = new Logger(AdminController.name);
 
@@ -154,13 +169,149 @@ export class AdminController {
     private readonly retention: RetentionNotificationsService,
     private readonly appVersion: AppVersionService,
     private readonly fxRates: FxRatesService,
+    private readonly commission: CommissionService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
     private readonly abonnements: AbonnementsService,
     private readonly auth: AuthService,
     private readonly points: PointsService,
     private readonly prestataires: PrestatairesService,
+    private readonly audit: AdminAuditService,
+    private readonly superviseurs: SuperviseursService,
+    private readonly prestatairesInternes: PrestatairesInternesService,
+    private readonly sms: YasSmsService,
   ) {}
+
+  @Get("prestataires-internes")
+  listPrestatairesInternes(
+    @Query("q") q?: string,
+    @Query("actif") actifRaw?: string,
+    @Query("serviceId") serviceId?: string,
+  ) {
+    const actif =
+      actifRaw === "true" ? true : actifRaw === "false" ? false : undefined;
+    return this.prestatairesInternes.list({
+      q: q?.trim() || undefined,
+      actif,
+      serviceId: serviceId?.trim() || undefined,
+    });
+  }
+
+  @Get("prestataires-internes/:id")
+  getPrestataireInterne(@Param("id") id: string) {
+    return this.prestatairesInternes.getById(id);
+  }
+
+  @Post("prestataires-internes")
+  createPrestataireInterne(
+    @Body()
+    body: {
+      displayName?: string;
+      telephone?: string | null;
+      serviceId?: string | null;
+      quartier?: string | null;
+      actif?: boolean;
+    },
+  ) {
+    return this.prestatairesInternes.create(body);
+  }
+
+  @Patch("prestataires-internes/:id")
+  updatePrestataireInterne(
+    @Param("id") id: string,
+    @Body()
+    body: {
+      displayName?: string;
+      telephone?: string | null;
+      serviceId?: string | null;
+      quartier?: string | null;
+      actif?: boolean;
+    },
+  ) {
+    return this.prestatairesInternes.update(id, body);
+  }
+
+  @Delete("prestataires-internes/:id")
+  deletePrestataireInterne(@Param("id") id: string) {
+    return this.prestatairesInternes.remove(id);
+  }
+
+  @Get("superviseurs")
+  listSuperviseurs(
+    @Query("q") q?: string,
+    @Query("actif") actifRaw?: string,
+  ) {
+    const actif =
+      actifRaw === "true" ? true : actifRaw === "false" ? false : undefined;
+    return this.superviseurs.list({
+      q: q?.trim() || undefined,
+      actif,
+    });
+  }
+
+  @Get("superviseurs/:id")
+  getSuperviseur(@Param("id") id: string) {
+    return this.superviseurs.getById(id);
+  }
+
+  @Post("superviseurs")
+  createSuperviseur(
+    @Body()
+    body: {
+      displayName?: string;
+      email?: string;
+      telephone?: string | null;
+      zones?: string[];
+      actif?: boolean;
+      startedAt?: string | null;
+    },
+  ) {
+    return this.superviseurs.create(body);
+  }
+
+  @Patch("superviseurs/:id")
+  updateSuperviseur(
+    @Param("id") id: string,
+    @Body()
+    body: {
+      displayName?: string;
+      email?: string;
+      telephone?: string | null;
+      zones?: string[];
+      actif?: boolean;
+      startedAt?: string | null;
+    },
+  ) {
+    return this.superviseurs.update(id, body);
+  }
+
+  @Delete("superviseurs/:id")
+  deleteSuperviseur(@Param("id") id: string) {
+    return this.superviseurs.remove(id);
+  }
+
+  @Get("historique")
+  listHistorique(
+    @Query("page") pageRaw?: string,
+    @Query("pageSize") pageSizeRaw?: string,
+    @Query("q") q?: string,
+    @Query("actorId") actorId?: string,
+    @Query("method") method?: string,
+    @Query("from") from?: string,
+    @Query("to") to?: string,
+  ) {
+    const page = Math.max(1, Number(pageRaw) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(pageSizeRaw) || 30));
+    return this.audit.list({
+      page,
+      pageSize,
+      q: q?.trim() || undefined,
+      actorId: actorId?.trim() || undefined,
+      method: method?.trim()?.toUpperCase() || undefined,
+      from: from?.trim() || undefined,
+      to: to?.trim() || undefined,
+    });
+  }
 
   @Get("app-versions")
   listAppVersions() {
@@ -186,7 +337,12 @@ export class AdminController {
 
   @Get("fx-rates")
   getFxRates() {
-    return this.fxRates.getRates(true);
+    return this.fxRates.getAdminRates();
+  }
+
+  @Post("fx-rates/refresh-market")
+  refreshFxMarket(@CurrentUser() admin: CurrentUserPayload) {
+    return this.fxRates.refreshMarket(admin?.userId ?? null);
   }
 
   @Patch("fx-rates")
@@ -197,9 +353,199 @@ export class AdminController {
       xofPerUsd?: number;
       xofPerEur?: number;
       eurPerUsd?: number;
+      pair?: "eur_xof" | "usd_xof" | "eur_usd" | "usd_eur";
+      useMarket?: boolean;
+      appliedRate?: number;
     },
   ) {
+    if (body?.pair) {
+      return this.fxRates.updatePair(
+        body.pair,
+        {
+          useMarket: body.useMarket,
+          appliedRate: body.appliedRate,
+        },
+        admin?.userId ?? null,
+      );
+    }
     return this.fxRates.updateRates(body ?? {}, admin?.userId ?? null);
+  }
+
+  @Get("commission-settings")
+  getCommissionSettings() {
+    return this.commission.listServicesWithRates();
+  }
+
+  @Patch("commission-settings")
+  async updateCommissionSettings(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Body()
+    body: {
+      defaultRate?: number | string;
+      serviceRates?: Array<{ serviceId: string; rate: number | string | null }>;
+    },
+  ) {
+    await this.commission.updateSettings(body ?? {}, admin?.userId ?? null);
+    return this.commission.listServicesWithRates();
+  }
+
+  @Get("me")
+  async getAdminMe(@CurrentUser() admin: CurrentUserPayload) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: admin.userId },
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        isAdministrateur: true,
+        displayName: true,
+        createdAt: true,
+      },
+    });
+    if (!user || user.role !== "ADMIN") {
+      throw new BadRequestException("Compte administrateur introuvable");
+    }
+    return {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      isAdministrateur: Boolean(user.isAdministrateur),
+      displayName: user.displayName?.trim() || null,
+      createdAt: user.createdAt.toISOString(),
+    };
+  }
+
+  private async requireAdministrateur(admin: CurrentUserPayload) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: admin.userId },
+      select: { role: true, isAdministrateur: true },
+    });
+    if (!user || user.role !== "ADMIN" || !user.isAdministrateur) {
+      throw new ForbiddenException(
+        "Seuls les administrateurs peuvent gérer les utilisateurs du backoffice.",
+      );
+    }
+  }
+
+  @Get("utilisateurs")
+  async listBackofficeUsers(@CurrentUser() admin: CurrentUserPayload) {
+    await this.requireAdministrateur(admin);
+    const rows = await this.prisma.user.findMany({
+      where: { role: "ADMIN" },
+      orderBy: [{ isAdministrateur: "desc" }, { createdAt: "asc" }],
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        isAdministrateur: true,
+        emailVerified: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        email: row.email,
+        displayName: row.displayName?.trim() || null,
+        isAdministrateur: Boolean(row.isAdministrateur),
+        emailVerified: row.emailVerified,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+    };
+  }
+
+  @Post("utilisateurs")
+  async createBackofficeUser(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Body()
+    body: {
+      email?: string;
+      password?: string;
+      displayName?: string;
+    },
+  ) {
+    await this.requireAdministrateur(admin);
+    const email = String(body?.email ?? "")
+      .trim()
+      .toLowerCase();
+    const password = String(body?.password ?? "");
+    const displayName = String(body?.displayName ?? "").trim();
+    if (!email || !email.includes("@")) {
+      throw new BadRequestException("Email invalide");
+    }
+    if (password.length < 8) {
+      throw new BadRequestException(
+        "Le mot de passe doit contenir au moins 8 caractères",
+      );
+    }
+    const existing = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new ConflictException("Un compte existe déjà avec cet email");
+    }
+    const bcrypt = await import("bcrypt");
+    const passwordHash = await bcrypt.hash(password, 10);
+    const codeParrainage = `ADM${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+    const created = await this.prisma.user.create({
+      data: {
+        email,
+        passwordHash,
+        role: "ADMIN",
+        isAdministrateur: false,
+        displayName: displayName || null,
+        emailVerified: true,
+        codeParrainage,
+      },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        isAdministrateur: true,
+        emailVerified: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+    return {
+      id: created.id,
+      email: created.email,
+      displayName: created.displayName?.trim() || null,
+      isAdministrateur: false,
+      emailVerified: created.emailVerified,
+      createdAt: created.createdAt.toISOString(),
+      updatedAt: created.updatedAt.toISOString(),
+    };
+  }
+
+  @Delete("utilisateurs/:id")
+  async deleteBackofficeUser(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Param("id") id: string,
+  ) {
+    await this.requireAdministrateur(admin);
+    if (id === admin.userId) {
+      throw new BadRequestException(
+        "Vous ne pouvez pas supprimer votre propre compte.",
+      );
+    }
+    const target = await this.prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true, isAdministrateur: true },
+    });
+    if (!target || target.role !== "ADMIN") {
+      throw new BadRequestException("Utilisateur backoffice introuvable");
+    }
+    if (target.isAdministrateur) {
+      throw new BadRequestException(
+        "Impossible de supprimer un compte administrateur.",
+      );
+    }
+    await this.prisma.user.delete({ where: { id: target.id } });
+    return { success: true };
   }
 
   @Get("points")
@@ -358,6 +704,226 @@ export class AdminController {
   }
 
   /**
+   * Campagne SMS (Yas) — audience rôle ou sélection d’utilisateurs.
+   * message requis (tronqué à 160 car. côté Yas).
+   */
+  @Post("notifications/sms")
+  async createSmsCampaign(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Body()
+    body: {
+      message?: string;
+      audience?: "TOUT" | "ALL" | "PARTICULIER" | "PRESTATAIRE" | "SELECTION";
+      userIds?: string[];
+    },
+  ) {
+    const message = String(body?.message ?? "").trim();
+    if (!message) {
+      throw new BadRequestException("message requis");
+    }
+
+    const audienceRaw = String(body?.audience ?? "TOUT").toUpperCase();
+    const audience =
+      audienceRaw === "ALL"
+        ? "TOUT"
+        : audienceRaw === "SELECTION" ||
+            audienceRaw === "PARTICULIER" ||
+            audienceRaw === "PRESTATAIRE" ||
+            audienceRaw === "TOUT"
+          ? audienceRaw
+          : "TOUT";
+
+    type Target = {
+      userId: string;
+      role: "PARTICULIER" | "PRESTATAIRE";
+      name: string;
+      phone: string;
+    };
+    const targets: Target[] = [];
+    const seenPhones = new Set<string>();
+
+    const pushTarget = (t: Target) => {
+      const key = t.phone.replace(/\D/g, "");
+      if (!key || seenPhones.has(key)) return;
+      seenPhones.add(key);
+      targets.push(t);
+    };
+
+    if (audience === "SELECTION") {
+      const userIds = Array.isArray(body?.userIds)
+        ? body.userIds.map((id) => String(id ?? "").trim()).filter(Boolean)
+        : [];
+      if (!userIds.length) {
+        throw new BadRequestException("userIds requis pour une sélection");
+      }
+      const [particuliers, prestataires] = await Promise.all([
+        this.prisma.particulier.findMany({
+          where: { userId: { in: userIds } },
+          select: {
+            userId: true,
+            prenom: true,
+            nom: true,
+            telephone: true,
+          },
+        }),
+        this.prisma.prestataire.findMany({
+          where: { userId: { in: userIds } },
+          select: { userId: true, nom: true, telephone: true },
+        }),
+      ]);
+      for (const p of particuliers) {
+        if (!p.telephone?.trim()) continue;
+        pushTarget({
+          userId: p.userId,
+          role: "PARTICULIER",
+          name: `${p.prenom} ${p.nom}`.trim(),
+          phone: p.telephone.trim(),
+        });
+      }
+      for (const p of prestataires) {
+        if (!p.telephone?.trim()) continue;
+        pushTarget({
+          userId: p.userId,
+          role: "PRESTATAIRE",
+          name: p.nom.trim(),
+          phone: p.telephone.trim(),
+        });
+      }
+    } else {
+      const wantPart =
+        audience === "TOUT" || audience === "PARTICULIER";
+      const wantPrest =
+        audience === "TOUT" || audience === "PRESTATAIRE";
+      if (wantPart) {
+        const rows = await this.prisma.particulier.findMany({
+          where: {
+            telephone: { not: null },
+            NOT: { telephone: "" },
+          },
+          select: {
+            userId: true,
+            prenom: true,
+            nom: true,
+            telephone: true,
+          },
+        });
+        for (const p of rows) {
+          if (!p.telephone?.trim()) continue;
+          pushTarget({
+            userId: p.userId,
+            role: "PARTICULIER",
+            name: `${p.prenom} ${p.nom}`.trim(),
+            phone: p.telephone.trim(),
+          });
+        }
+      }
+      if (wantPrest) {
+        const rows = await this.prisma.prestataire.findMany({
+          where: {
+            telephone: { not: null },
+            NOT: { telephone: "" },
+          },
+          select: { userId: true, nom: true, telephone: true },
+        });
+        for (const p of rows) {
+          if (!p.telephone?.trim()) continue;
+          pushTarget({
+            userId: p.userId,
+            role: "PRESTATAIRE",
+            name: p.nom.trim(),
+            phone: p.telephone.trim(),
+          });
+        }
+      }
+    }
+
+    let sentCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
+    const recipients: Array<{
+      userId: string;
+      role: string;
+      name: string;
+      phone: string;
+      status: "SENT" | "SKIPPED" | "FAILED";
+    }> = [];
+
+    // Envoi séquentiel pour éviter de saturer l’API Yas.
+    for (const t of targets) {
+      const ok = await this.sms.send(t.phone, message);
+      if (ok) {
+        sentCount += 1;
+        recipients.push({ ...t, status: "SENT" });
+      } else {
+        // numéro invalide ou API → FAILED (skipped si plus de destinataires au départ sans téléphone déjà filtrés)
+        failedCount += 1;
+        recipients.push({ ...t, status: "FAILED" });
+      }
+    }
+
+    if (!targets.length) {
+      skippedCount = 0;
+    }
+
+    const campaign = await this.prisma.smsCampaign.create({
+      data: {
+        message,
+        audience,
+        sentCount,
+        skippedCount,
+        failedCount,
+        createdBy: admin?.userId ?? null,
+        recipients,
+      },
+    });
+
+    this.logger.log(
+      `[SMS] campagne ${campaign.id} audience=${audience} sent=${sentCount} failed=${failedCount}`,
+    );
+
+    return {
+      ok: true,
+      id: campaign.id,
+      audience,
+      sent: sentCount,
+      failed: failedCount,
+      skipped: skippedCount,
+      totalTargets: targets.length,
+    };
+  }
+
+  @Get("notifications/sms")
+  async listSmsCampaigns(
+    @Query("limit") limit?: string,
+    @Query("offset") offset?: string,
+  ) {
+    const take = Math.min(Math.max(Number(limit ?? 50), 1), 100);
+    const skip = Math.max(Number(offset ?? 0), 0);
+    const [total, rows] = await Promise.all([
+      this.prisma.smsCampaign.count(),
+      this.prisma.smsCampaign.findMany({
+        orderBy: { createdAt: "desc" },
+        take,
+        skip,
+      }),
+    ]);
+    return {
+      total,
+      items: rows.map((r) => ({
+        id: r.id,
+        message: r.message,
+        audience: r.audience,
+        sentCount: r.sentCount,
+        skippedCount: r.skippedCount,
+        failedCount: r.failedCount,
+        createdBy: r.createdBy,
+        createdAt: r.createdAt.toISOString(),
+        recipients: r.recipients,
+      })),
+    };
+  }
+
+  /**
    * Liste admin des notifications envoyées (pour audit / support).
    * audience = "TOUT" | "PARTICULIER" | "PRESTATAIRE"
    */
@@ -452,6 +1018,270 @@ export class AdminController {
   }
 
   /**
+   * Tableau de bord admin (pilotage plateforme) :
+   * KPI, finance, évolution, file « À traiter ».
+   */
+  @Get("dashboard")
+  async getDashboard(@Query("months") months?: string) {
+    const allowed = new Set([1, 3, 6, 12]);
+    const parsed = Number(months ?? 6);
+    const periodMonths = allowed.has(parsed) ? parsed : 6;
+
+    const now = new Date();
+    const start = new Date(
+      now.getFullYear(),
+      now.getMonth() - (periodMonths - 1),
+      1,
+      0,
+      0,
+      0,
+      0,
+    );
+    const end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+
+    const [
+      entreprisesActives,
+      entreprisesTotal,
+      superviseursActifs,
+      superviseursTotal,
+      prestatairesActifs,
+      prestatairesTotal,
+      demandesParticulierPeriode,
+      demandesEntreprisePeriode,
+      demandesEnCoursPart,
+      demandesEnCoursEnt,
+      demandesAttentePart,
+      demandesAttenteEnt,
+      prestationsTerminees,
+      lignesPayees,
+      facturesPayees,
+      facturesOuvertes,
+      souscriptionsRecues,
+      evolutionPartRows,
+      evolutionEntRows,
+    ] = await Promise.all([
+      this.prisma.entreprise.count({ where: { actif: true } }),
+      this.prisma.entreprise.count(),
+      this.prisma.entreprise.count({
+        where: { actif: true, representant: { not: null } },
+      }),
+      this.prisma.entreprise.count({
+        where: { representant: { not: null } },
+      }),
+      this.prisma.prestataire.count({ where: { actif: true } }),
+      this.prisma.prestataire.count(),
+      this.prisma.prestation.count({
+        where: { createdAt: { gte: start, lt: end } },
+      }),
+      this.prisma.entrepriseDemande.count({
+        where: { createdAt: { gte: start, lt: end } },
+      }),
+      this.prisma.prestation.count({
+        where: {
+          statut: {
+            in: [
+              StatutPrestation.ACCEPTEE,
+              StatutPrestation.EN_COURS,
+              StatutPrestation.TERMINEE,
+            ],
+          },
+        },
+      }),
+      this.prisma.entrepriseDemande.count({
+        where: { statut: StatutEntrepriseDemande.EN_COURS },
+      }),
+      this.prisma.prestation.count({
+        where: { statut: StatutPrestation.EN_ATTENTE },
+      }),
+      this.prisma.entrepriseDemande.count({
+        where: { statut: StatutEntrepriseDemande.EN_ATTENTE },
+      }),
+      this.prisma.prestation.count({
+        where: {
+          createdAt: { gte: start, lt: end },
+          statut: {
+            in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE],
+          },
+        },
+      }),
+      this.prisma.demandePrestation.findMany({
+        where: {
+          prestation: {
+            createdAt: { gte: start, lt: end },
+            statut: {
+              in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE],
+            },
+          },
+        },
+        select: { prix: true },
+      }),
+      this.prisma.factureEntreprise.findMany({
+        where: {
+          statut: StatutFactureEntreprise.PAYEE,
+          issuedAt: { gte: start, lt: end },
+        },
+        select: { amountHt: true, issuedAt: true },
+      }),
+      this.prisma.factureEntreprise.findMany({
+        where: {
+          statut: {
+            in: [
+              StatutFactureEntreprise.EN_ATTENTE,
+              StatutFactureEntreprise.PARTIELLE,
+              StatutFactureEntreprise.EN_RETARD,
+            ],
+          },
+        },
+        select: { amountTtc: true, amountPaid: true, statut: true },
+      }),
+      this.prisma.souscriptionEntreprise.count({
+        where: { statut: StatutSouscriptionEntreprise.RECUE },
+      }),
+      this.prisma.prestation.findMany({
+        where: { createdAt: { gte: start, lt: end } },
+        select: { createdAt: true },
+      }),
+      this.prisma.entrepriseDemande.findMany({
+        where: { createdAt: { gte: start, lt: end } },
+        select: { createdAt: true },
+      }),
+    ]);
+
+    const commissionSettings = await this.commission.getSettings();
+    const commissionRate = commissionSettings.defaultRate;
+
+    const caParticuliers = lignesPayees.reduce(
+      (sum, row) => sum + (row.prix != null ? Number(row.prix) : 0),
+      0,
+    );
+    const caEntreprises = facturesPayees.reduce(
+      (sum, row) => sum + Number(row.amountHt),
+      0,
+    );
+    const chiffreAffairesHt = Math.round(caParticuliers + caEntreprises);
+    const commissions = Math.round(chiffreAffairesHt * commissionRate);
+
+    let facturesEnAttenteMontant = 0;
+    let facturesEnAttenteCount = 0;
+    let facturesEnRetardCount = 0;
+    for (const f of facturesOuvertes) {
+      const reste = Math.max(0, Number(f.amountTtc) - Number(f.amountPaid));
+      if (reste <= 0) continue;
+      facturesEnAttenteMontant += reste;
+      facturesEnAttenteCount += 1;
+      if (f.statut === StatutFactureEntreprise.EN_RETARD) {
+        facturesEnRetardCount += 1;
+      }
+    }
+    facturesEnAttenteMontant = Math.round(facturesEnAttenteMontant);
+
+    const demandesPeriode =
+      demandesParticulierPeriode + demandesEntreprisePeriode;
+    const demandesEnCours = demandesEnCoursPart + demandesEnCoursEnt;
+    const demandesAAffecter = demandesAttentePart + demandesAttenteEnt;
+
+    const monthKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}`;
+    const demandesByMonth = new Map<string, number>();
+    const caByMonth = new Map<string, number>();
+
+    for (const row of evolutionPartRows) {
+      const k = monthKey(row.createdAt);
+      demandesByMonth.set(k, (demandesByMonth.get(k) ?? 0) + 1);
+    }
+    for (const row of evolutionEntRows) {
+      const k = monthKey(row.createdAt);
+      demandesByMonth.set(k, (demandesByMonth.get(k) ?? 0) + 1);
+    }
+
+    const prestationsPayeesDetail = await this.prisma.prestation.findMany({
+      where: {
+        createdAt: { gte: start, lt: end },
+        statut: {
+          in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE],
+        },
+      },
+      select: {
+        createdAt: true,
+        lignes: { select: { prix: true } },
+      },
+    });
+
+    for (const p of prestationsPayeesDetail) {
+      const k = monthKey(p.createdAt);
+      const montant = p.lignes.reduce(
+        (s, l) => s + (l.prix != null ? Number(l.prix) : 0),
+        0,
+      );
+      caByMonth.set(k, (caByMonth.get(k) ?? 0) + montant);
+    }
+    for (const f of facturesPayees) {
+      const k = monthKey(f.issuedAt);
+      caByMonth.set(k, (caByMonth.get(k) ?? 0) + Number(f.amountHt));
+    }
+
+    const labels: string[] = [];
+    const demandesSeries: number[] = [];
+    const caSeries: number[] = [];
+    const commissionsSeries: number[] = [];
+
+    for (let i = 0; i < periodMonths; i += 1) {
+      const d = new Date(start.getFullYear(), start.getMonth() + i, 1);
+      const k = monthKey(d);
+      const ca = Math.round(caByMonth.get(k) ?? 0);
+      labels.push(
+        d.toLocaleString("fr-FR", { month: "short" }).replace(".", ""),
+      );
+      demandesSeries.push(demandesByMonth.get(k) ?? 0);
+      caSeries.push(ca);
+      commissionsSeries.push(Math.round(ca * commissionRate));
+    }
+
+    return {
+      periodMonths,
+      periodLabel:
+        periodMonths === 1
+          ? "le mois en cours"
+          : `${periodMonths} derniers mois`,
+      kpis: {
+        entreprisesActives,
+        entreprisesTotal,
+        superviseursActifs,
+        superviseursTotal,
+        prestatairesActifs,
+        prestatairesTotal,
+        demandesPeriode,
+        demandesEnCours,
+        demandesAAffecter,
+      },
+      finance: {
+        prestationsTerminees,
+        chiffreAffairesHt,
+        commissions,
+        commissionRate,
+        facturesEnAttenteMontant,
+        facturesEnAttenteCount,
+        facturesEnRetardCount,
+      },
+      aTraiter: {
+        demandesAAffecter,
+        facturesEnRetard: facturesEnRetardCount,
+        souscriptionsRecues,
+      },
+      evolution: {
+        labels,
+        demandes: demandesSeries,
+        chiffreAffaires: caSeries,
+        commissions: commissionsSeries,
+      },
+      badges: {
+        demandes: demandesAAffecter,
+        facturation: facturesEnRetardCount,
+        souscriptions: souscriptionsRecues,
+      },
+    };
+  }
+
+  /**
    * Evolution mensuelle cumulée sur N mois
    * - prestataires (vert)
    * - clients (jaune)
@@ -525,45 +1355,148 @@ export class AdminController {
     };
   }
 
-  /** Soldes agrégés pour l’écran admin Wallet. */
+  /**
+   * Soldes / cumulés pour l’écran admin Wallet.
+   *
+   * Modèle caisse maître :
+   * - Tout encaissement (prestation brut, abo prestataire, abo entreprise)
+   *   crédite le wallet GENERAL.
+   * - La part prestataire est aussi créditée sur son wallet (allocation).
+   * - Un retrait prestataire débite les deux wallets.
+   *
+   * Snapshot :
+   * - totalSolde = balance(GENERAL)  ← KPI « Total solde »
+   * - soldePrestataire = Σ balance(PRESTATAIRE)
+   *
+   * Cumuls :
+   * - totalAbonnementsPrestataire = SUM ABONNEMENT GENERAL sans source entreprise
+   * - abonnementsEntreprise = SUM(paiements_entreprises.amount)
+   * - commissionMilleService = SUM(meta.fee) des PRESTATION GENERAL
+   * - walletMilleServices = commission + abo prestataire + abo entreprise
+   * - totalRetire = SUM(retraits TRAITE) + SUM(RETRAIT_PLATEFORME)
+   */
   @Get("wallet/summary")
   async getWalletSummary() {
-    const [generalRow, prestataireAgg, withdrawalTraites, retraitsPlateforme] =
-      await Promise.all([
-        this.prisma.wallet.findFirst({
-          where: { type: WalletType.GENERAL },
-          select: { balance: true },
-        }),
-        this.prisma.wallet.aggregate({
-          where: { prestataireId: { not: null } },
-          _sum: { balance: true },
-        }),
-        this.prisma.withdrawalRequest.findMany({
-          where: { status: WithdrawalStatus.TRAITE },
-          select: { meta: true },
-        }),
-        this.prisma.walletTransaction.aggregate({
-          where: { type: TransactionType.RETRAIT_PLATEFORME },
-          _sum: { amount: true },
-        }),
-      ]);
+    const generalWallet = await this.prisma.wallet.findFirst({
+      where: { type: WalletType.GENERAL },
+      select: { id: true, balance: true },
+    });
+    const generalId = generalWallet?.id ?? null;
 
-    const soldeMilleServices = generalRow ? Number(generalRow.balance) : 0;
-    const soldesPrestataires = Number(prestataireAgg._sum.balance ?? 0);
-    const totalSolde = soldeMilleServices + soldesPrestataires;
+    const [
+      prestataireAgg,
+      aboRows,
+      prestationGeneralRows,
+      abonnementsEntreprise,
+      withdrawalTraites,
+      retraitsPlateforme,
+    ] = await Promise.all([
+      this.prisma.wallet.aggregate({
+        where: { type: WalletType.PRESTATAIRE },
+        _sum: { balance: true },
+      }),
+      generalId
+        ? this.prisma.walletTransaction.findMany({
+            where: {
+              walletId: generalId,
+              type: TransactionType.ABONNEMENT,
+            },
+            select: { amount: true, meta: true },
+          })
+        : Promise.resolve([]),
+      generalId
+        ? this.prisma.walletTransaction.findMany({
+            where: {
+              walletId: generalId,
+              type: TransactionType.PRESTATION,
+            },
+            select: { amount: true, meta: true },
+          })
+        : Promise.resolve([]),
+      this.prisma.paiementEntreprise.aggregate({
+        _sum: { amount: true },
+      }),
+      this.prisma.withdrawalRequest.findMany({
+        where: { status: WithdrawalStatus.TRAITE },
+        select: { meta: true },
+      }),
+      this.prisma.walletTransaction.aggregate({
+        where: { type: TransactionType.RETRAIT_PLATEFORME },
+        _sum: { amount: true },
+      }),
+    ]);
 
-    const retraitPrestataires = withdrawalTraites.reduce(
-      (s, r) => s + (metaWithdrawalAmount(r.meta) ?? 0),
-      0,
+    const soldeMilleServices = generalWallet
+      ? Number(generalWallet.balance)
+      : 0;
+    const soldePrestataire = Number(prestataireAgg._sum.balance ?? 0);
+    /** Total solde = wallet général uniquement. */
+    const totalSolde = soldeMilleServices;
+
+    let totalAbonnementsPrestataire = 0;
+    for (const row of aboRows) {
+      const meta =
+        row.meta && typeof row.meta === "object" && !Array.isArray(row.meta)
+          ? (row.meta as Record<string, unknown>)
+          : null;
+      if (meta?.source === "entreprise") continue;
+      totalAbonnementsPrestataire += Number(row.amount);
+    }
+    totalAbonnementsPrestataire =
+      Math.round(totalAbonnementsPrestataire * 100) / 100;
+
+    const totalAbonnementsEntreprise = Number(
+      abonnementsEntreprise._sum.amount ?? 0,
     );
+
+    let totalCommissionMilleService = 0;
+    for (const row of prestationGeneralRows) {
+      const meta =
+        row.meta && typeof row.meta === "object" && !Array.isArray(row.meta)
+          ? (row.meta as Record<string, unknown>)
+          : null;
+      const fee = meta?.fee;
+      if (typeof fee === "number" && Number.isFinite(fee)) {
+        totalCommissionMilleService += fee;
+      } else {
+        // Anciennes écritures : amount = fee uniquement.
+        totalCommissionMilleService += Number(row.amount);
+      }
+    }
+    totalCommissionMilleService =
+      Math.round(totalCommissionMilleService * 100) / 100;
+
+    const retraitPrestataires = withdrawalTraites.reduce((s, r) => {
+      const amount = metaWithdrawalAmount(r.meta);
+      return amount != null ? s + amount : s;
+    }, 0);
     const retraitPlateforme = Number(retraitsPlateforme._sum.amount ?? 0);
+    const totalRetire =
+      Math.round((retraitPrestataires + retraitPlateforme) * 100) / 100;
+
+    /** Part plateforme : commissions + tous les abonnements. */
+    const walletMilleServices =
+      Math.round(
+        (totalCommissionMilleService +
+          totalAbonnementsPrestataire +
+          totalAbonnementsEntreprise) *
+          100,
+      ) / 100;
 
     return {
       totalSolde,
-      credit: soldeMilleServices,
+      walletMilleServices,
+      totalAbonnementsPrestataire,
+      abonnementsEntreprise: totalAbonnementsEntreprise,
+      commissionMilleService: totalCommissionMilleService,
+      soldePrestataire,
+      totalRetire,
       soldeMilleServices,
-      soldesPrestataires,
-      retraitTotal: retraitPrestataires + retraitPlateforme,
+      credit: soldeMilleServices,
+      soldesPrestataires: soldePrestataire,
+      retraitTotal: totalRetire,
+      retraitPrestataires,
+      retraitPlateforme,
     };
   }
 
@@ -845,19 +1778,26 @@ export class AdminController {
       metaBase.samirpayTransactionId = push.transactionId;
       metaBase.samirpayReference = push.disburseToken;
       const metaPayloadPay = metaBase as Prisma.InputJsonValue;
-      await this.prisma.$transaction([
-        this.prisma.wallet.update({
-          where: { id: wallet.id },
-          data: { balance: { decrement: amount } },
-        }),
-        this.prisma.withdrawalRequest.update({
+      await this.prisma.$transaction(async (tx) => {
+        await this.wallets.debitPrestataireAndGeneral({
+          tx,
+          prestataireId: row.prestataireId,
+          amount,
+          meta: {
+            withdrawalRequestId: row.id,
+            payoutMethod: effectiveMethod,
+            samirpayDisburse: true,
+            samirpayTransactionId: push.transactionId,
+          },
+        });
+        await tx.withdrawalRequest.update({
           where: { id: row.id },
           data: {
             status: WithdrawalStatus.TRAITE,
             meta: metaPayloadPay,
           },
-        }),
-      ]);
+        });
+      });
       return {
         ok: true,
         status: WithdrawalStatus.TRAITE,
@@ -873,33 +1813,25 @@ export class AdminController {
     const metaPayload = metaBase as Prisma.InputJsonValue;
 
     const amount = metaWithdrawalAmount(row.meta);
-    const wallet = await this.prisma.wallet.findUnique({
-      where: { prestataireId: row.prestataireId },
-      select: { id: true, balance: true },
-    });
-    if (!wallet) {
-      throw new BadRequestException("Wallet du prestataire introuvable");
-    }
     if (amount != null && amount > 0) {
-      const bal = Number(wallet.balance);
-      if (amount > bal) {
-        throw new BadRequestException(
-          "Solde insuffisant pour valider ce montant",
-        );
-      }
-      await this.prisma.$transaction([
-        this.prisma.wallet.update({
-          where: { id: wallet.id },
-          data: { balance: { decrement: amount } },
-        }),
-        this.prisma.withdrawalRequest.update({
+      await this.prisma.$transaction(async (tx) => {
+        await this.wallets.debitPrestataireAndGeneral({
+          tx,
+          prestataireId: row.prestataireId,
+          amount,
+          meta: {
+            withdrawalRequestId: row.id,
+            payoutMethod: effectiveMethod,
+          },
+        });
+        await tx.withdrawalRequest.update({
           where: { id: row.id },
           data: {
             status: WithdrawalStatus.TRAITE,
             meta: metaPayload,
           },
-        }),
-      ]);
+        });
+      });
     } else {
       await this.prisma.withdrawalRequest.update({
         where: { id: row.id },
@@ -1059,7 +1991,7 @@ export class AdminController {
     @Query("offset") offset?: string,
     @Query("search") search?: string,
   ) {
-    const take = Math.min(Math.max(Number(limit ?? 10), 1), 100);
+    const take = Math.min(Math.max(Number(limit ?? 10), 1), 1000);
     const skip = Math.max(Number(offset ?? 0), 0);
     const q = search?.trim();
 
@@ -1097,17 +2029,23 @@ export class AdminController {
               adresse: true,
               avatarUrl: true,
               statut: true,
+              points: true,
               createdAt: true,
               user: {
                 select: {
                   id: true,
                   email: true,
                   emailVerified: true,
+                  codeParrainage: true,
                 },
               },
             },
           }),
         ]);
+
+      const demandesCeMoisById = await this.countDemandesParticuliersCeMois(
+        rows.map((p) => p.id),
+      );
 
       return {
         stats: {
@@ -1129,6 +2067,11 @@ export class AdminController {
             adresse: p.adresse ?? "",
             avatarUrl: p.avatarUrl,
             dateAdhesion: p.createdAt.toISOString(),
+            points: p.points ?? 0,
+            codeParrainage: p.user.codeParrainage ?? "",
+            demandesCeMois: demandesCeMoisById.get(p.id) ?? 0,
+            // Pas d’abonnement particulier en base pour l’instant.
+            abonnementActif: false,
             actif,
             statut: actif ? "Actif" : "Inactif",
           };
@@ -1161,17 +2104,23 @@ export class AdminController {
               telephone: true,
               adresse: true,
               avatarUrl: true,
+              points: true,
               createdAt: true,
               user: {
                 select: {
                   id: true,
                   email: true,
                   emailVerified: true,
+                  codeParrainage: true,
                 },
               },
             },
           }),
         ]);
+
+      const demandesCeMoisById = await this.countDemandesParticuliersCeMois(
+        rows.map((p) => p.id),
+      );
 
       return {
         stats: {
@@ -1193,12 +2142,37 @@ export class AdminController {
             adresse: p.adresse ?? "",
             avatarUrl: p.avatarUrl,
             dateAdhesion: p.createdAt.toISOString(),
+            points: p.points ?? 0,
+            codeParrainage: p.user.codeParrainage ?? "",
+            demandesCeMois: demandesCeMoisById.get(p.id) ?? 0,
+            abonnementActif: false,
             actif,
             statut: actif ? "Actif" : "Inactif",
           };
         }),
       };
     }
+  }
+
+  private async countDemandesParticuliersCeMois(ids: string[]) {
+    const map = new Map<string, number>();
+    if (!ids.length) return map;
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    const grouped = await this.prisma.prestation.groupBy({
+      by: ["particulierId"],
+      where: {
+        particulierId: { in: ids },
+        createdAt: { gte: monthStart },
+        statut: { not: StatutPrestation.ANNULEE },
+      },
+      _count: { _all: true },
+    });
+    for (const row of grouped) {
+      map.set(row.particulierId, row._count._all);
+    }
+    return map;
   }
 
   @Get("clients/:id")
@@ -1210,6 +2184,7 @@ export class AdminController {
       telephone: string | null;
       adresse: string | null;
       avatarUrl: string | null;
+      points: number;
       statut?: ParticulierStatut;
       createdAt: Date;
       updatedAt: Date;
@@ -1217,6 +2192,7 @@ export class AdminController {
         id: string;
         email: string;
         emailVerified: boolean;
+        codeParrainage: string | null;
         createdAt: Date;
       };
     } | null;
@@ -1231,6 +2207,7 @@ export class AdminController {
           telephone: true,
           adresse: true,
           avatarUrl: true,
+          points: true,
           statut: true,
           createdAt: true,
           updatedAt: true,
@@ -1239,6 +2216,7 @@ export class AdminController {
               id: true,
               email: true,
               emailVerified: true,
+              codeParrainage: true,
               createdAt: true,
             },
           },
@@ -1258,6 +2236,7 @@ export class AdminController {
           telephone: true,
           adresse: true,
           avatarUrl: true,
+          points: true,
           createdAt: true,
           updatedAt: true,
           user: {
@@ -1265,6 +2244,7 @@ export class AdminController {
               id: true,
               email: true,
               emailVerified: true,
+              codeParrainage: true,
               createdAt: true,
             },
           },
@@ -1276,10 +2256,54 @@ export class AdminController {
       throw new BadRequestException("Client introuvable");
     }
 
-    const [prestationsTotal, prestationsAnnulees] = await Promise.all([
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+
+    const [
+      prestationsTotal,
+      prestationsAnnulees,
+      prestationsTerminees,
+      demandesCeMois,
+      demandes,
+    ] = await Promise.all([
       this.prisma.prestation.count({ where: { particulierId } }),
       this.prisma.prestation.count({
         where: { particulierId, statut: StatutPrestation.ANNULEE },
+      }),
+      this.prisma.prestation.count({
+        where: {
+          particulierId,
+          statut: {
+            in: [StatutPrestation.TERMINEE, StatutPrestation.PAYEE],
+          },
+        },
+      }),
+      this.prisma.prestation.count({
+        where: {
+          particulierId,
+          createdAt: { gte: monthStart },
+          statut: { not: StatutPrestation.ANNULEE },
+        },
+      }),
+      this.prisma.prestation.findMany({
+        where: { particulierId },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+        select: {
+          id: true,
+          typeDeTache: true,
+          description: true,
+          budget: true,
+          ville: true,
+          statut: true,
+          createdAt: true,
+          updatedAt: true,
+          prestataire: { select: { nom: true } },
+          prestataireService: {
+            select: { service: { select: { libelle: true } } },
+          },
+        },
       }),
     ]);
 
@@ -1287,6 +2311,36 @@ export class AdminController {
       p.statut !== undefined
         ? p.statut === ParticulierStatut.ACTIF
         : p.user.emailVerified;
+
+    const demandesMapped = demandes.map((d) => ({
+      id: d.id,
+      titre:
+        d.typeDeTache?.trim() ||
+        d.prestataireService?.service?.libelle ||
+        "Demande",
+      prestataire: d.prestataire?.nom ?? "—",
+      service: d.prestataireService?.service?.libelle ?? "—",
+      ville: d.ville ?? "",
+      budget: d.budget != null ? Math.round(Number(d.budget)) : null,
+      statut: statutPrestationLabelFr(d.statut),
+      statutCode: d.statut,
+      createdAt: d.createdAt.toISOString(),
+      updatedAt: d.updatedAt.toISOString(),
+    }));
+
+    const historique = [
+      {
+        at: p.createdAt.toISOString(),
+        label: "Compte particulier créé",
+        type: "compte",
+      },
+      ...demandesMapped.slice(0, 40).map((d) => ({
+        at: d.createdAt,
+        label: `Demande « ${d.titre} » · ${d.statut}`,
+        type: "demande",
+      })),
+    ].sort((a, b) => +new Date(b.at) - +new Date(a.at));
+
     return {
       id: p.id,
       userId: p.user.id,
@@ -1300,11 +2354,56 @@ export class AdminController {
       dateAdhesion: p.createdAt.toISOString(),
       compteCreeLe: p.user.createdAt.toISOString(),
       misAJourLe: p.updatedAt.toISOString(),
+      points: p.points ?? 0,
+      codeParrainage: p.user.codeParrainage ?? "",
+      demandesCeMois,
+      abonnementActif: false,
       prestationsTotal,
       prestationsAnnulees,
+      prestationsTerminees,
+      demandes: demandesMapped,
+      historique,
+      stats: {
+        demandes: prestationsTotal,
+        terminees: prestationsTerminees,
+        annulees: prestationsAnnulees,
+        demandesCeMois,
+      },
       actif,
       statut: actif ? "Actif" : "Inactif",
     };
+  }
+
+  @Patch("clients/:id")
+  async updateClient(
+    @Param("id") particulierId: string,
+    @Body()
+    body: {
+      prenom?: string;
+      nom?: string;
+      telephone?: string;
+      adresse?: string;
+    },
+  ) {
+    const existing = await this.prisma.particulier.findUnique({
+      where: { id: particulierId },
+      select: { id: true },
+    });
+    if (!existing) throw new BadRequestException("Client introuvable");
+
+    const data: Prisma.ParticulierUpdateInput = {};
+    if (body.prenom != null) data.prenom = body.prenom.trim();
+    if (body.nom != null) data.nom = body.nom.trim();
+    if (body.telephone != null) data.telephone = body.telephone.trim() || null;
+    if (body.adresse != null) data.adresse = body.adresse.trim() || null;
+    if (!Object.keys(data).length) {
+      throw new BadRequestException("Aucune modification");
+    }
+    await this.prisma.particulier.update({
+      where: { id: particulierId },
+      data,
+    });
+    return this.getClientDetails(particulierId);
   }
 
   /**
@@ -1340,7 +2439,7 @@ export class AdminController {
         data: { emailVerified: actif },
       });
     }
-    return { actif, statut: actif ? "Actif" : "Inactif" };
+    return this.getClientDetails(particulierId);
   }
 
   @Delete("clients/:id")
@@ -1402,10 +2501,12 @@ export class AdminController {
             userId: true,
             nom: true,
             telephone: true,
+            avatarUrl: true,
             actif: true,
             statutVerification: true,
+            points: true,
             user: {
-              select: { email: true },
+              select: { email: true, codeParrainage: true },
             },
             avis: {
               select: { note: true },
@@ -1451,11 +2552,14 @@ export class AdminController {
           nom: collapseDuplicateNameTokens(p.nom),
           email: p.user?.email ?? "",
           telephone: p.telephone ?? "",
+          avatarUrl: p.avatarUrl,
           metier: p.servicesProposes[0]?.service?.libelle ?? "—",
           serviceIds: p.servicesProposes.map((ps) => ps.service.id),
           statut: p.actif ? "Actif" : "Inactif",
           actif: p.actif,
           statutVerification: p.statutVerification,
+          points: p.points ?? 0,
+          codeParrainage: p.user?.codeParrainage ?? "",
           noteMoyenne,
           nbAvis: notes.length,
           documentsTotal,
@@ -1510,7 +2614,8 @@ export class AdminController {
       where: { id: prestataireId },
       select: {
         userId: true,
-        user: { select: { role: true } },
+        nom: true,
+        user: { select: { role: true, email: true } },
       },
     });
     if (!prestataire) {
@@ -1519,8 +2624,9 @@ export class AdminController {
     if (prestataire.user.role !== Role.PRESTATAIRE) {
       throw new BadRequestException("Utilisateur invalide");
     }
+    const nom = prestataire.nom?.trim() || prestataire.user.email;
     await this.prisma.user.delete({ where: { id: prestataire.userId } });
-    return { success: true };
+    return { success: true, nom };
   }
 
   /**
@@ -1710,6 +2816,8 @@ export class AdminController {
       actif: prestataire.actif,
       statutVerification: prestataire.statutVerification,
       dateAdhesion: prestataire.createdAt.toISOString(),
+      points: prestataire.points ?? 0,
+      codeParrainage: prestataire.user?.codeParrainage ?? "",
       metier,
       noteMoyenne,
       nbAvis: notes.length,
@@ -1979,7 +3087,7 @@ export class AdminController {
     @Query("offset") offset?: string,
     @Query("statut") statutFilter?: string,
   ) {
-    const take = Math.min(Math.max(Number(limit ?? 20), 1), 100);
+    const take = Math.min(Math.max(Number(limit ?? 20), 1), 1000);
     const skip = Math.max(Number(offset ?? 0), 0);
 
     const allowed = new Set<string>(Object.values(StatutPrestation));
@@ -2033,7 +3141,6 @@ export class AdminController {
           statut: true,
           typeDeTache: true,
           description: true,
-          budget: true,
           adresse: true,
           createdAt: true,
           updatedAt: true,
@@ -2043,8 +3150,17 @@ export class AdminController {
           prestataire: { select: { id: true, nom: true, telephone: true } },
           prestataireService: {
             select: {
-              service: { select: { libelle: true, slug: true } },
+              service: {
+                select: {
+                  libelle: true,
+                  slug: true,
+                  commissionRate: true,
+                },
+              },
             },
+          },
+          lignes: {
+            select: { prix: true },
           },
         },
       }),
@@ -2062,28 +3178,164 @@ export class AdminController {
         annulee,
       },
       total: filteredTotal,
-      items: rows.map((r) => ({
-        id: r.id,
-        statut: r.statut,
-        statutLabel: statutPrestationLabelFr(r.statut),
-        typeDeTache: r.typeDeTache ?? null,
-        description: r.description ?? null,
-        budget: r.budget != null ? Number(r.budget) : null,
-        adresse: r.adresse ?? null,
-        createdAt: r.createdAt.toISOString(),
-        updatedAt: r.updatedAt.toISOString(),
-        serviceLibelle: r.prestataireService?.service?.libelle ?? null,
+      items: rows.map((r) => {
+        const prixValues = (r.lignes ?? []).map((l) => l.prix);
+        const hasAllPrices =
+          prixValues.length > 0 &&
+          prixValues.every(
+            (p) => p != null && Number.isFinite(Number(p)) && Number(p) > 0,
+          );
+        const prix = hasAllPrices
+          ? Math.round(
+              prixValues.reduce((sum, p) => sum + Number(p), 0),
+            )
+          : null;
+        const commissionMilleServices =
+          prix != null
+            ? this.wallets.splitPrestationAmount(prix, {
+                serviceCommissionRate:
+                  r.prestataireService?.service?.commissionRate ?? null,
+              }).fee
+            : null;
+        return {
+          id: r.id,
+          statut: r.statut,
+          statutLabel: statutPrestationLabelFr(r.statut),
+          typeDeTache: r.typeDeTache ?? null,
+          description: r.description ?? null,
+          prix,
+          commissionMilleServices,
+          adresse: r.adresse ?? null,
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+          serviceLibelle: r.prestataireService?.service?.libelle ?? null,
+          particulier: {
+            id: r.particulier.id,
+            nomComplet: `${r.particulier.prenom} ${r.particulier.nom}`.trim(),
+            telephone: r.particulier.telephone ?? null,
+          },
+          prestataire: {
+            id: r.prestataire.id,
+            nom: collapseDuplicateNameTokens(r.prestataire.nom),
+            telephone: r.prestataire.telephone ?? null,
+          },
+        };
+      }),
+    };
+  }
+
+  @Get("demandes-mille-services/:id")
+  async getDemandeMilleService(@Param("id") id: string) {
+    const row = await this.prisma.prestation.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        statut: true,
+        typeDeTache: true,
+        description: true,
+        imageUrl: true,
+        budget: true,
+        adresse: true,
+        latitude: true,
+        longitude: true,
+        codePostal: true,
+        ville: true,
+        noteParticulier: true,
+        acceptedAt: true,
+        startedAt: true,
+        completedAt: true,
+        annulePar: true,
+        pointsUtilises: true,
+        reductionPointsFcfa: true,
+        createdAt: true,
+        updatedAt: true,
         particulier: {
-          id: r.particulier.id,
-          nomComplet: `${r.particulier.prenom} ${r.particulier.nom}`.trim(),
-          telephone: r.particulier.telephone ?? null,
+          select: {
+            id: true,
+            nom: true,
+            prenom: true,
+            telephone: true,
+            userId: true,
+          },
         },
         prestataire: {
-          id: r.prestataire.id,
-          nom: collapseDuplicateNameTokens(r.prestataire.nom),
-          telephone: r.prestataire.telephone ?? null,
+          select: { id: true, nom: true, telephone: true, avatarUrl: true },
         },
+        prestataireService: {
+          select: {
+            id: true,
+            service: { select: { id: true, libelle: true, slug: true } },
+          },
+        },
+        lignes: {
+          select: {
+            id: true,
+            libelle: true,
+            prix: true,
+          },
+          orderBy: { createdAt: "asc" },
+        },
+        avis: {
+          select: {
+            id: true,
+            note: true,
+            commentaire: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    if (!row) throw new NotFoundException("Prestation introuvable");
+
+    return {
+      id: row.id,
+      statut: row.statut,
+      statutLabel: statutPrestationLabelFr(row.statut),
+      typeDeTache: row.typeDeTache ?? null,
+      description: row.description ?? null,
+      imageUrl: row.imageUrl ?? null,
+      budget: row.budget != null ? Number(row.budget) : null,
+      adresse: row.adresse ?? null,
+      latitude: row.latitude != null ? Number(row.latitude) : null,
+      longitude: row.longitude != null ? Number(row.longitude) : null,
+      codePostal: row.codePostal ?? null,
+      ville: row.ville ?? null,
+      noteParticulier: row.noteParticulier ?? null,
+      acceptedAt: row.acceptedAt?.toISOString() ?? null,
+      startedAt: row.startedAt?.toISOString() ?? null,
+      completedAt: row.completedAt?.toISOString() ?? null,
+      annulePar: row.annulePar ?? null,
+      pointsUtilises: row.pointsUtilises,
+      reductionPointsFcfa: row.reductionPointsFcfa,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+      serviceLibelle: row.prestataireService?.service?.libelle ?? null,
+      serviceSlug: row.prestataireService?.service?.slug ?? null,
+      particulier: {
+        id: row.particulier.id,
+        userId: row.particulier.userId,
+        nomComplet: `${row.particulier.prenom} ${row.particulier.nom}`.trim(),
+        telephone: row.particulier.telephone ?? null,
+      },
+      prestataire: {
+        id: row.prestataire.id,
+        nom: collapseDuplicateNameTokens(row.prestataire.nom),
+        telephone: row.prestataire.telephone ?? null,
+        avatarUrl: row.prestataire.avatarUrl ?? null,
+      },
+      lignes: row.lignes.map((l) => ({
+        id: l.id,
+        libelle: l.libelle,
+        prix: l.prix != null ? Number(l.prix) : null,
       })),
+      avis: row.avis
+        ? {
+            id: row.avis.id,
+            note: row.avis.note,
+            commentaire: row.avis.commentaire ?? null,
+            createdAt: row.avis.createdAt.toISOString(),
+          }
+        : null,
     };
   }
 
@@ -2145,6 +3397,7 @@ export class AdminController {
   /** Liste des métiers (services) avec nombre de prestataires liés (ligne PrestataireService). */
   @Get("services")
   async getServicesForAdmin() {
+    const settings = await this.commission.getSettings();
     const rows = await this.prisma.service.findMany({
       orderBy: { libelle: "asc" },
       select: {
@@ -2152,59 +3405,98 @@ export class AdminController {
         libelle: true,
         slug: true,
         icone: true,
-        tarifs: true,
         actif: true,
+        commissionRate: true,
         createdAt: true,
         _count: {
-          select: { prestataires: true },
+          select: { prestataires: true, catalogue: true },
         },
       },
     });
     return {
-      items: rows.map((s) => ({
-        id: s.id,
-        libelle: s.libelle,
-        slug: s.slug,
-        icone: s.icone,
-        tarif: this.parseServiceTarifValue(s.tarifs),
-        actif: s.actif,
-        createdAt: s.createdAt.toISOString(),
-        prestatairesCount: s._count.prestataires,
-      })),
+      defaultCommissionRate: settings.defaultRate,
+      items: rows.map((s) => {
+        const override =
+          s.commissionRate != null ? Number(s.commissionRate) : null;
+        return {
+          id: s.id,
+          libelle: s.libelle,
+          slug: s.slug,
+          icone: s.icone,
+          actif: s.actif,
+          commissionRate: override,
+          effectiveCommissionRate: override ?? settings.defaultRate,
+          createdAt: s.createdAt.toISOString(),
+          prestatairesCount: s._count.prestataires,
+          prestationsCount: s._count.catalogue,
+        };
+      }),
     };
   }
 
   @Post("services")
   async createService(
-    @Body() body: { libelle?: string; tarif?: number | string; icone?: string | null },
+    @Body()
+    body: {
+      libelle?: string;
+      icone?: string | null;
+      prestations?: string[] | string;
+    },
   ) {
     const libelle = body?.libelle?.trim();
     if (!libelle) {
       throw new BadRequestException("Libellé requis");
     }
-    const tarif = this.parsePositiveTarif(body?.tarif, { required: true });
     const icone = this.normalizeServiceIcone(body?.icone);
     const base = this.slugifyServiceLabel(libelle);
     const slug = await this.ensureUniqueServiceSlug(base);
-    const created = await this.prisma.service.create({
-      data: {
-        libelle,
-        slug,
-        icone,
-        tarifs: tarif != null ? String(tarif) : null,
-        actif: true,
-      },
-      select: {
-        id: true,
-        libelle: true,
-        slug: true,
-        icone: true,
-        tarifs: true,
-        actif: true,
-        createdAt: true,
-        _count: { select: { prestataires: true } },
-      },
+    const prestationLibelles = this.normalizeCatalogueLibelles(body?.prestations);
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const service = await tx.service.create({
+        data: {
+          libelle,
+          slug,
+          icone,
+          tarifs: null,
+          actif: true,
+        },
+        select: {
+          id: true,
+          libelle: true,
+          slug: true,
+          icone: true,
+          actif: true,
+          createdAt: true,
+        },
+      });
+
+      if (prestationLibelles.length) {
+        await tx.cataloguePrestation.createMany({
+          data: prestationLibelles.map((label, index) => ({
+            serviceId: service.id,
+            libelle: label,
+            ordre: index + 1,
+            actif: true,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      const counts = await tx.service.findUnique({
+        where: { id: service.id },
+        select: {
+          _count: { select: { prestataires: true, catalogue: true } },
+        },
+      });
+
+      return {
+        ...service,
+        prestatairesCount: counts?._count.prestataires ?? 0,
+        prestationsCount: counts?._count.catalogue ?? 0,
+      };
     });
+
     void this.retention
       .notifyNewService(created.id, created.libelle)
       .catch((e) =>
@@ -2217,11 +3509,231 @@ export class AdminController {
       libelle: created.libelle,
       slug: created.slug,
       icone: created.icone,
-      tarif: this.parseServiceTarifValue(created.tarifs),
       actif: created.actif,
       createdAt: created.createdAt.toISOString(),
-      prestatairesCount: created._count.prestataires,
+      prestatairesCount: created.prestatairesCount,
+      prestationsCount: created.prestationsCount,
     };
+  }
+
+  /** Catalogue de prestations d'un métier (sans prix). */
+  @Get("services/:serviceId/prestations")
+  async getServiceCatalogue(@Param("serviceId") serviceId: string) {
+    const service = await this.prisma.service.findUnique({
+      where: { id: serviceId },
+      select: { id: true, libelle: true },
+    });
+    if (!service) {
+      throw new BadRequestException("Métier introuvable");
+    }
+    const rows = await this.prisma.cataloguePrestation.findMany({
+      where: { serviceId },
+      orderBy: [{ ordre: "asc" }, { libelle: "asc" }],
+      select: {
+        id: true,
+        libelle: true,
+        ordre: true,
+        actif: true,
+        createdAt: true,
+        _count: { select: { offres: true } },
+      },
+    });
+    return {
+      service: { id: service.id, libelle: service.libelle },
+      items: rows.map((r) => ({
+        id: r.id,
+        libelle: r.libelle,
+        ordre: r.ordre,
+        actif: r.actif,
+        createdAt: r.createdAt.toISOString(),
+        offresCount: r._count.offres,
+      })),
+    };
+  }
+
+  /**
+   * Ajoute en une fois toutes les prestations du catalogue d'un métier.
+   * Une ligne = un libellé. Les doublons (même libellé) sont ignorés.
+   */
+  @Post("services/:serviceId/prestations/bulk")
+  async bulkCreateServiceCatalogue(
+    @Param("serviceId") serviceId: string,
+    @Body() body: { libelles?: string[] | string; prestations?: string[] | string },
+  ) {
+    const service = await this.prisma.service.findUnique({
+      where: { id: serviceId },
+      select: { id: true, libelle: true },
+    });
+    if (!service) {
+      throw new BadRequestException("Métier introuvable");
+    }
+
+    const libelles = this.normalizeCatalogueLibelles(
+      body?.libelles ?? body?.prestations,
+    );
+    if (!libelles.length) {
+      throw new BadRequestException("Au moins une prestation est requise");
+    }
+    if (libelles.length > 200) {
+      throw new BadRequestException("Maximum 200 prestations par envoi");
+    }
+
+    const existing = await this.prisma.cataloguePrestation.findMany({
+      where: { serviceId },
+      select: { libelle: true, ordre: true },
+    });
+    const existingKeys = new Set(
+      existing.map((e) => e.libelle.trim().toLowerCase()),
+    );
+    const maxOrdre = existing.reduce((m, e) => Math.max(m, e.ordre ?? 0), 0);
+    const toCreate = libelles.filter((l) => !existingKeys.has(l.toLowerCase()));
+
+    if (toCreate.length) {
+      await this.prisma.cataloguePrestation.createMany({
+        data: toCreate.map((label, index) => ({
+          serviceId,
+          libelle: label,
+          ordre: maxOrdre + index + 1,
+          actif: true,
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    const rows = await this.prisma.cataloguePrestation.findMany({
+      where: { serviceId },
+      orderBy: [{ ordre: "asc" }, { libelle: "asc" }],
+      select: {
+        id: true,
+        libelle: true,
+        ordre: true,
+        actif: true,
+        createdAt: true,
+        _count: { select: { offres: true } },
+      },
+    });
+
+    return {
+      service: { id: service.id, libelle: service.libelle },
+      created: toCreate.length,
+      skipped: libelles.length - toCreate.length,
+      items: rows.map((r) => ({
+        id: r.id,
+        libelle: r.libelle,
+        ordre: r.ordre,
+        actif: r.actif,
+        createdAt: r.createdAt.toISOString(),
+        offresCount: r._count.offres,
+      })),
+    };
+  }
+
+  @Patch("services/:serviceId/prestations/:prestationId")
+  async updateServiceCatalogueItem(
+    @Param("serviceId") serviceId: string,
+    @Param("prestationId") prestationId: string,
+    @Body() body: { libelle?: string; actif?: boolean; ordre?: number },
+  ) {
+    const existing = await this.prisma.cataloguePrestation.findFirst({
+      where: { id: prestationId, serviceId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new BadRequestException("Prestation introuvable");
+    }
+    const data: { libelle?: string; actif?: boolean; ordre?: number } = {};
+    if (body.libelle !== undefined) {
+      const libelle = body.libelle.trim();
+      if (!libelle) throw new BadRequestException("Libellé invalide");
+      if (libelle.length > 200) {
+        throw new BadRequestException("Libellé trop long");
+      }
+      data.libelle = libelle;
+    }
+    if (typeof body.actif === "boolean") data.actif = body.actif;
+    if (body.ordre !== undefined) {
+      const ordre = Number(body.ordre);
+      if (!Number.isInteger(ordre) || ordre < 0) {
+        throw new BadRequestException("Ordre invalide");
+      }
+      data.ordre = ordre;
+    }
+    if (!Object.keys(data).length) {
+      throw new BadRequestException("Aucune modification");
+    }
+    try {
+      const updated = await this.prisma.cataloguePrestation.update({
+        where: { id: prestationId },
+        data,
+        select: {
+          id: true,
+          libelle: true,
+          ordre: true,
+          actif: true,
+          createdAt: true,
+          _count: { select: { offres: true } },
+        },
+      });
+      return {
+        id: updated.id,
+        libelle: updated.libelle,
+        ordre: updated.ordre,
+        actif: updated.actif,
+        createdAt: updated.createdAt.toISOString(),
+        offresCount: updated._count.offres,
+      };
+    } catch {
+      throw new BadRequestException(
+        "Impossible de mettre à jour (libellé déjà présent ?)",
+      );
+    }
+  }
+
+  @Delete("services/:serviceId/prestations/:prestationId")
+  async deleteServiceCatalogueItem(
+    @Param("serviceId") serviceId: string,
+    @Param("prestationId") prestationId: string,
+  ) {
+    const existing = await this.prisma.cataloguePrestation.findFirst({
+      where: { id: prestationId, serviceId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new BadRequestException("Prestation introuvable");
+    }
+    await this.prisma.cataloguePrestation.delete({ where: { id: prestationId } });
+    return { ok: true, id: prestationId };
+  }
+
+  private normalizeCatalogueLibelles(raw: unknown): string[] {
+    const lines: string[] = [];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item === "string") lines.push(item);
+        else if (item && typeof item === "object" && "libelle" in item) {
+          const libelle = (item as { libelle?: unknown }).libelle;
+          if (typeof libelle === "string") lines.push(libelle);
+        }
+      }
+    } else if (typeof raw === "string") {
+      lines.push(...raw.split(/\r?\n|;/));
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const line of lines) {
+      const label = line.replace(/^\s*[-•*\d.)]+\s*/, "").trim();
+      if (!label) continue;
+      if (label.length > 200) {
+        throw new BadRequestException(
+          `Libellé trop long (max 200) : « ${label.slice(0, 40)}… »`,
+        );
+      }
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(label);
+    }
+    return out;
   }
 
   @Patch("services/:serviceId")
@@ -2231,8 +3743,9 @@ export class AdminController {
     body: {
       actif?: boolean;
       libelle?: string;
-      tarif?: number | string | null;
       icone?: string | null;
+      /** Fraction 0–1, pourcentage 0–100, ou null pour revenir au taux global. */
+      commissionRate?: number | string | null;
     },
   ) {
     const existing = await this.prisma.service.findUnique({
@@ -2256,8 +3769,8 @@ export class AdminController {
       actif?: boolean;
       libelle?: string;
       slug?: string;
-      tarifs?: string | null;
       icone?: string | null;
+      commissionRate?: Prisma.Decimal | null;
     } = {};
     if (typeof body.actif === "boolean") {
       data.actif = body.actif;
@@ -2271,12 +3784,17 @@ export class AdminController {
       const base = this.slugifyServiceLabel(libelle);
       data.slug = await this.ensureUniqueServiceSlug(base, serviceId);
     }
-    if (body.tarif !== undefined) {
-      const tarif = this.parsePositiveTarif(body.tarif);
-      data.tarifs = tarif != null ? String(tarif) : null;
-    }
     if (body.icone !== undefined) {
       data.icone = this.normalizeServiceIcone(body.icone);
+    }
+    if (body.commissionRate !== undefined) {
+      if (body.commissionRate === null || body.commissionRate === "") {
+        data.commissionRate = null;
+      } else {
+        data.commissionRate = new Prisma.Decimal(
+          this.commission.normalizeIncomingRate(body.commissionRate),
+        );
+      }
     }
     if (Object.keys(data).length === 0) {
       throw new BadRequestException("Aucune modification");
@@ -2289,10 +3807,10 @@ export class AdminController {
         libelle: true,
         slug: true,
         icone: true,
-        tarifs: true,
         actif: true,
+        commissionRate: true,
         createdAt: true,
-        _count: { select: { prestataires: true } },
+        _count: { select: { prestataires: true, catalogue: true } },
       },
     });
     return {
@@ -2300,29 +3818,15 @@ export class AdminController {
       libelle: updated.libelle,
       slug: updated.slug,
       icone: updated.icone,
-      tarif: this.parseServiceTarifValue(updated.tarifs),
       actif: updated.actif,
+      commissionRate:
+        updated.commissionRate != null
+          ? Number(updated.commissionRate)
+          : null,
       createdAt: updated.createdAt.toISOString(),
       prestatairesCount: updated._count.prestataires,
+      prestationsCount: updated._count.catalogue,
     };
-  }
-
-  private parsePositiveTarif(
-    value: unknown,
-    opts?: { required?: boolean },
-  ): number | null {
-    const required = opts?.required === true;
-    if (value == null || value === "") {
-      if (required) {
-        throw new BadRequestException("Tarif requis");
-      }
-      return null;
-    }
-    const n = Number(value);
-    if (!Number.isFinite(n) || n < 0) {
-      throw new BadRequestException("Tarif invalide");
-    }
-    return Math.round(n * 100) / 100;
   }
 
   private normalizeServiceIcone(value: unknown): string | null {
@@ -2336,14 +3840,6 @@ export class AdminController {
       throw new BadRequestException("L'icône doit être une adresse https");
     }
     return s;
-  }
-
-  private parseServiceTarifValue(
-    value: string | null | undefined,
-  ): number | null {
-    if (!value || !value.trim()) return null;
-    const n = Number(value);
-    return Number.isFinite(n) ? n : null;
   }
 
   private slugifyServiceLabel(input: string): string {
