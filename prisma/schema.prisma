@@ -54,10 +54,30 @@ model User {
   filleuls       User[]          @relation("Parrainages")
   pointMovements PointMovement[]
   adminActionLogs AdminActionLog[]
+  passwordResetOtps PasswordResetOtp[]
 
   @@index([parraineParId])
   @@index([lastActiveAt])
   @@map("users")
+}
+
+/// Challenge OTP pour réinitialisation de mot de passe (email + téléphone).
+model PasswordResetOtp {
+  id         String    @id @default(cuid())
+  userId     String    @map("user_id")
+  email      String
+  phoneNorm  String    @map("phone_norm")
+  codeHash   String    @map("code_hash")
+  attempts   Int       @default(0)
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([email, phoneNorm, createdAt])
+  @@index([userId, createdAt])
+  @@map("password_reset_otps")
 }
 
 /// Journal des actions backoffice (multi-utilisateurs).
@@ -297,6 +317,13 @@ model PrestatairePhoto {
 // CATÉGORIES & SERVICES
 // =============================================================================
 
+/// Cible d’un métier : particuliers (domestique), entreprises (pro), ou les deux.
+enum ServiceAudience {
+  DOMESTIQUE
+  PROFESSIONNEL
+  LES_DEUX
+}
+
 model Service {
   id          String   @id @default(cuid())
   libelle     String
@@ -306,6 +333,8 @@ model Service {
   tarifs      String?  @db.Text // configuration générique de fourchettes de prix (ex: JSON)
   /// Taux commission plateforme (0–1). Null = taux global `AppCommissionSettings`.
   commissionRate Decimal? @map("commission_rate") @db.Decimal(8, 6)
+  /// Domestique (app particuliers), professionnel (B2B), ou les deux.
+  audience    ServiceAudience @default(LES_DEUX)
   actif       Boolean  @default(true)
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
@@ -314,6 +343,7 @@ model Service {
   catalogue            CataloguePrestation[]
   prestatairesInternes PrestataireInterne[]
 
+  @@index([audience, actif])
   @@map("services")
 }
 
@@ -434,6 +464,33 @@ enum TransactionType {
   RETRAIT_PLATEFORME
   /// Sortie liée à un retrait prestataire (débit miroir du wallet général).
   RETRAIT_PRESTATAIRE
+  /// Paiement de salaire RH (superviseurs / prestataires internes).
+  SALAIRE_RH
+}
+
+enum RhSalarieKind {
+  SUPERVISEUR
+  PRESTATAIRE_INTERNE
+}
+
+/// Paiement de salaire mensuel (équipe terrain RH).
+model RhSalairePaiement {
+  id                  String        @id @default(cuid())
+  /// Période YYYY-MM
+  periode             String
+  kind                RhSalarieKind
+  subjectId           String        @map("subject_id")
+  displayName         String        @map("display_name")
+  montant             Decimal       @db.Decimal(12, 2)
+  paidAt              DateTime      @map("paid_at")
+  paidByUserId        String?       @map("paid_by_user_id")
+  walletTransactionId String?       @map("wallet_transaction_id")
+  createdAt           DateTime      @default(now()) @map("created_at")
+
+  @@unique([periode, kind, subjectId])
+  @@index([periode])
+  @@index([subjectId])
+  @@map("rh_salaire_paiements")
 }
 
 enum WithdrawalMethod {
@@ -535,6 +592,8 @@ model Prestation {
   annulePar            Role?             @map("annule_par")
   pointsUtilises       Int               @default(0) @map("points_utilises")
   reductionPointsFcfa  Int               @default(0) @map("reduction_points_fcfa")
+  /// Taux de commission figé à la fin de prestation (fraction 0–1). Settle l’utilise tel quel.
+  commissionRateApplied Decimal?         @map("commission_rate_applied") @db.Decimal(8, 6)
   createdAt            DateTime          @default(now()) @map("created_at")
   updatedAt            DateTime          @updatedAt @map("updated_at")
 
@@ -545,6 +604,7 @@ model Prestation {
   pointMovements     PointMovement[]
   lignes             DemandePrestation[]
   avis               AvisPrestataire?
+  controleQualite    ControleQualite?
 
   @@index([particulierId])
   @@index([prestataireId])
@@ -793,6 +853,20 @@ model AppCommissionSettings {
   @@map("app_commission_settings")
 }
 
+/// Identité légale Mille Services (singleton) — utilisée dans les contrats B2B.
+model AppLegalSettings {
+  id           String   @id @default("default")
+  siege        String?  @db.Text
+  rccm         String?
+  ninea        String?
+  representant String?
+  fonction     String?
+  updatedAt    DateTime @updatedAt @map("updated_at")
+  updatedBy    String?  @map("updated_by")
+
+  @@map("app_legal_settings")
+}
+
 // =============================================================================
 // OFFRES & ESPACE ENTREPRISES (B2B)
 // =============================================================================
@@ -837,36 +911,92 @@ model OffreEntrepriseComparaison {
 enum StatutSouscriptionEntreprise {
   RECUE
   EN_ETUDE
-  PROPOSITION
-  CONTRAT
+  DOCS_DEMANDES
+  ACCEPTEE
+  CONTRAT_ENVOYE
+  CONTRAT_SIGNE
   ACTIVE
   REFUSEE
+  /// @deprecated — normalisé en ACCEPTEE
+  PROPOSITION
+  /// @deprecated — normalisé en CONTRAT_ENVOYE
+  CONTRAT
+}
+
+enum TypeDocumentSouscription {
+  BON_COMMANDE
+  NINEA
+  RCCM
+  PIECE_IDENTITE
+}
+
+enum StatutDocumentSouscription {
+  EN_ATTENTE
+  VALIDE
+  A_REMPLACER
+  REFUSE
 }
 
 model SouscriptionEntreprise {
-  id             String                       @id @default(cuid())
-  reference      String                       @unique
-  offreId        String                       @map("offre_id")
-  entrepriseNom  String                       @map("entreprise_nom")
-  secteur        String?
-  representant   String
-  fonction       String?
-  email          String
-  telephone      String
-  adresse        String?                      @db.Text
-  info           String?                      @db.Text
-  accepteContact Boolean                      @default(true) @map("accepte_contact")
-  statut         StatutSouscriptionEntreprise @default(RECUE)
-  entrepriseId   String?                      @map("entreprise_id")
-  createdAt      DateTime                     @default(now()) @map("created_at")
-  updatedAt      DateTime                     @updatedAt @map("updated_at")
+  id                String                       @id @default(cuid())
+  reference         String                       @unique
+  offreId           String                       @map("offre_id")
+  entrepriseNom     String                       @map("entreprise_nom")
+  secteur           String?
+  representant      String
+  fonction          String?
+  email             String
+  telephone         String
+  adresse           String?                      @db.Text
+  /// Numéro NINEA saisi au formulaire (distinct du PDF justificatif).
+  nineaNumero       String?                      @map("ninea_numero")
+  /// Numéro RCCM saisi au formulaire (distinct du PDF justificatif).
+  rccmNumero        String?                      @map("rccm_numero")
+  info              String?                      @db.Text
+  accepteContact    Boolean                      @default(true) @map("accepte_contact")
+  statut            StatutSouscriptionEntreprise @default(EN_ETUDE)
+  /// Hash du mot de passe de suivi (généré à la réception du dossier).
+  suiviPasswordHash String?                      @map("suivi_password_hash")
+  /// Message admin (refus, documents à corriger, etc.).
+  motifAdmin        String?                      @map("motif_admin") @db.Text
+  /// Champs du contrat généré (modèle Mille Services), éditables avant envoi.
+  contratData       Json?                        @map("contrat_data")
+  contratUrl        String?                      @map("contrat_url")
+  contratEnvoyeAt   DateTime?                    @map("contrat_envoye_at")
+  contratSigneAt    DateTime?                    @map("contrat_signe_at")
+  signatureNom      String?                      @map("signature_nom")
+  /// Image de signature (dessin manuscrit ou fichier uploadé).
+  signatureUrl      String?                      @map("signature_url")
+  signatureIp       String?                      @map("signature_ip")
+  entrepriseId      String?                      @map("entreprise_id")
+  createdAt         DateTime                     @default(now()) @map("created_at")
+  updatedAt         DateTime                     @updatedAt @map("updated_at")
 
-  offre      OffreEntreprise @relation(fields: [offreId], references: [id], onDelete: Restrict)
-  entreprise Entreprise?     @relation(fields: [entrepriseId], references: [id], onDelete: SetNull)
+  offre      OffreEntreprise                   @relation(fields: [offreId], references: [id], onDelete: Restrict)
+  entreprise Entreprise?                       @relation(fields: [entrepriseId], references: [id], onDelete: SetNull)
+  documents  SouscriptionEntrepriseDocument[]
 
   @@index([statut, createdAt])
   @@index([email])
   @@map("souscriptions_entreprises")
+}
+
+model SouscriptionEntrepriseDocument {
+  id             String                     @id @default(cuid())
+  souscriptionId String                     @map("souscription_id")
+  type           TypeDocumentSouscription
+  url            String
+  fileName       String?                    @map("file_name")
+  statut         StatutDocumentSouscription @default(EN_ATTENTE)
+  motif          String?                    @db.Text
+  uploadedAt     DateTime                   @default(now()) @map("uploaded_at")
+  updatedAt      DateTime                   @updatedAt @map("updated_at")
+
+  souscription SouscriptionEntreprise @relation(fields: [souscriptionId], references: [id], onDelete: Cascade)
+
+  @@unique([souscriptionId, type])
+  @@index([souscriptionId])
+  @@map("souscriptions_entreprises_documents")
 }
 
 model Entreprise {
@@ -996,12 +1126,34 @@ model Superviseur {
   avatarUrl   String?  @map("avatar_url")
   zones       String[] @default([])
   actif       Boolean  @default(true)
+  /// false = pause (le superviseur n’est plus éligible à l’affectation auto).
+  disponible  Boolean  @default(true)
   startedAt   DateTime @default(now()) @map("started_at")
+  /// Contrat de travail salarié
+  salaireMensuel         Decimal?  @map("salaire_mensuel") @db.Decimal(12, 2)
+  dateNaissance          DateTime? @map("date_naissance") @db.Date
+  lieuNaissance          String?   @map("lieu_naissance")
+  adresse                String?   @db.Text
+  pieceIdentite          String?   @map("piece_identite")
+  typeContrat            String?   @map("type_contrat")
+  dateFinCdd             DateTime? @map("date_fin_cdd") @db.Date
+  periodeEssai           String?   @map("periode_essai")
+  horaires               String?
+  indemnites             String?   @db.Text
+  avantages              String?   @db.Text
+  modePaiement           String?   @map("mode_paiement")
+  contratUrl             String?   @map("contrat_url")
+  contratSigneUrl        String?   @map("contrat_signe_url")
+  contratSignatureToken  String?   @unique @map("contrat_signature_token")
+  contratEnvoyeAt        DateTime? @map("contrat_envoye_at")
+  contratSigneAt         DateTime? @map("contrat_signe_at")
+  signatureUrl           String?   @map("signature_url")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
-  user     User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
-  demandes EntrepriseDemande[]
+  user               User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
+  demandes           EntrepriseDemande[]
+  controlesQualite   ControleQualite[]
 
   @@index([actif])
   @@map("superviseurs")
@@ -1018,6 +1170,25 @@ model PrestataireInterne {
   avatarUrl   String?  @map("avatar_url")
   actif       Boolean  @default(true)
   startedAt   DateTime @default(now()) @map("started_at")
+  /// Contrat de travail salarié
+  salaireMensuel         Decimal?  @map("salaire_mensuel") @db.Decimal(12, 2)
+  dateNaissance          DateTime? @map("date_naissance") @db.Date
+  lieuNaissance          String?   @map("lieu_naissance")
+  adresse                String?   @db.Text
+  pieceIdentite          String?   @map("piece_identite")
+  typeContrat            String?   @map("type_contrat")
+  dateFinCdd             DateTime? @map("date_fin_cdd") @db.Date
+  periodeEssai           String?   @map("periode_essai")
+  horaires               String?
+  indemnites             String?   @db.Text
+  avantages              String?   @db.Text
+  modePaiement           String?   @map("mode_paiement")
+  contratUrl             String?   @map("contrat_url")
+  contratSigneUrl        String?   @map("contrat_signe_url")
+  contratSignatureToken  String?   @unique @map("contrat_signature_token")
+  contratEnvoyeAt        DateTime? @map("contrat_envoye_at")
+  contratSigneAt         DateTime? @map("contrat_signe_at")
+  signatureUrl           String?   @map("signature_url")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -1057,6 +1228,7 @@ model EntrepriseDemande {
   superviseur        Superviseur?        @relation(fields: [superviseurId], references: [id], onDelete: SetNull)
   prestataire        Prestataire?        @relation(fields: [prestataireId], references: [id], onDelete: SetNull)
   prestataireInterne PrestataireInterne? @relation(fields: [prestataireInterneId], references: [id], onDelete: SetNull)
+  controleQualite    ControleQualite?
 
   @@index([entrepriseId, statut])
   @@index([siteId])
@@ -1064,4 +1236,49 @@ model EntrepriseDemande {
   @@index([superviseurId])
   @@index([prestataireInterneId])
   @@map("entreprise_demandes")
+}
+
+// =============================================================================
+// CONTRÔLE QUALITÉ (superviseur — après fin de prestation B2C / demande B2B)
+// =============================================================================
+
+enum TypeSourceControle {
+  PRESTATION_B2C
+  DEMANDE_B2B
+}
+
+enum StatutControleQualite {
+  A_VERIFIER
+  EN_VISITE
+  VALIDEE
+  ANOMALIE
+}
+
+/// Contrôle terrain créé à la fin d'une prestation / demande, affecté équitablement.
+model ControleQualite {
+  id                  String                @id @default(cuid())
+  typeSource          TypeSourceControle    @map("type_source")
+  prestationId        String?               @unique @map("prestation_id")
+  entrepriseDemandeId String?               @unique @map("entreprise_demande_id")
+  superviseurId       String?               @map("superviseur_id")
+  statut              StatutControleQualite @default(A_VERIFIER)
+  affecteAt           DateTime?             @map("affecte_at")
+  demarreAt           DateTime?             @map("demarre_at")
+  clotureAt           DateTime?             @map("cloture_at")
+  note                String?               @db.Text
+  /// URLs photos (anomalie / preuve), JSON string[].
+  photos              Json?
+  /// Formulaire état des lieux (brouillon ou validé) — JSON structuré.
+  rapport             Json?
+  createdAt           DateTime              @default(now()) @map("created_at")
+  updatedAt           DateTime              @updatedAt @map("updated_at")
+
+  prestation        Prestation?        @relation(fields: [prestationId], references: [id], onDelete: Cascade)
+  entrepriseDemande EntrepriseDemande? @relation(fields: [entrepriseDemandeId], references: [id], onDelete: Cascade)
+  superviseur       Superviseur?       @relation(fields: [superviseurId], references: [id], onDelete: SetNull)
+
+  @@index([superviseurId, statut])
+  @@index([statut])
+  @@index([createdAt])
+  @@map("controles_qualite")
 }

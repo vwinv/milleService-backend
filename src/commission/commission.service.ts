@@ -51,6 +51,12 @@ export class CommissionService implements OnModuleInit {
     });
   }
 
+  /** Invalide les caches mémoire (après écriture hors setServiceRate / updateSettings). */
+  invalidateCaches(): void {
+    this.cache = null;
+    this.overridesCache = null;
+  }
+
   private clampRate(n: number): number {
     return Math.min(1, Math.max(0, n));
   }
@@ -65,20 +71,33 @@ export class CommissionService implements OnModuleInit {
     return this.clampRate(n);
   }
 
-  /** Accepte fraction (0.35) ou pourcentage (35) → fraction 0–1. */
+  /**
+   * Accepte fraction (0–1) ou pourcentage (2–100) → fraction 0–1.
+   * Rejette (1, 2) comme ambigu (1,5 pourrait être 1,5 % ou une fraction invalide).
+   */
   normalizeIncomingRate(raw: unknown): number {
-    const n = this.parseRate(raw);
-    if (n == null) {
+    if (raw == null || raw === "") {
       throw new BadRequestException("Taux de commission invalide");
     }
-    // Si l’admin envoie 35 au lieu de 0.35
+    const n =
+      typeof raw === "number"
+        ? raw
+        : Number(String(raw).replace(",", ".").trim());
+    if (!Number.isFinite(n) || n < 0) {
+      throw new BadRequestException("Taux de commission invalide");
+    }
+    if (n > 100) {
+      throw new BadRequestException("Taux de commission invalide (max 100 %)");
+    }
+    if (n > 1 && n < 2) {
+      throw new BadRequestException(
+        "Taux ambigu : utilisez une fraction (ex. 0,35) ou un pourcentage (ex. 35)",
+      );
+    }
     if (n > 1) {
-      if (n > 100) {
-        throw new BadRequestException("Taux de commission invalide (max 100 %)");
-      }
       return this.clampRate(n / 100);
     }
-    return n;
+    return this.clampRate(n);
   }
 
   private toSnapshot(row: {
@@ -121,7 +140,9 @@ export class CommissionService implements OnModuleInit {
    */
   resolveRate(serviceRate?: unknown): number {
     const override = this.parseRate(
-      serviceRate != null && typeof serviceRate === "object" && "toNumber" in (serviceRate as object)
+      serviceRate != null &&
+        typeof serviceRate === "object" &&
+        "toNumber" in (serviceRate as object)
         ? Number(serviceRate as Prisma.Decimal)
         : serviceRate,
     );
@@ -197,15 +218,71 @@ export class CommissionService implements OnModuleInit {
     },
     updatedBy?: string | null,
   ): Promise<CommissionPublicSnapshot> {
-    if (body.defaultRate !== undefined) {
-      await this.updateDefaultRate(body.defaultRate, updatedBy);
-    }
+    await this.ensureDefaults();
+
+    const nextDefault =
+      body.defaultRate !== undefined
+        ? this.normalizeIncomingRate(body.defaultRate)
+        : undefined;
+
+    const serviceUpdates: Array<{
+      serviceId: string;
+      rate: Prisma.Decimal | null;
+    }> = [];
+
     if (Array.isArray(body.serviceRates)) {
       for (const item of body.serviceRates) {
         if (!item?.serviceId) continue;
-        await this.setServiceRate(item.serviceId, item.rate);
+        let next: Prisma.Decimal | null = null;
+        if (item.rate !== null && item.rate !== undefined && item.rate !== "") {
+          next = new Prisma.Decimal(this.normalizeIncomingRate(item.rate));
+        }
+        serviceUpdates.push({ serviceId: item.serviceId, rate: next });
       }
     }
+
+    if (serviceUpdates.length > 0) {
+      const ids = serviceUpdates.map((u) => u.serviceId);
+      const found = await this.prisma.service.findMany({
+        where: { id: { in: ids } },
+        select: { id: true },
+      });
+      if (found.length !== new Set(ids).size) {
+        throw new BadRequestException("Métier introuvable");
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      if (nextDefault !== undefined) {
+        await tx.appCommissionSettings.update({
+          where: { id: "default" },
+          data: {
+            defaultRate: new Prisma.Decimal(nextDefault),
+            updatedBy: updatedBy?.trim() || null,
+          },
+        });
+      }
+
+      if (serviceUpdates.length === 0) return;
+
+      const allNull = serviceUpdates.every((u) => u.rate == null);
+      if (allNull) {
+        await tx.service.updateMany({
+          where: { id: { in: serviceUpdates.map((u) => u.serviceId) } },
+          data: { commissionRate: null },
+        });
+        return;
+      }
+
+      for (const u of serviceUpdates) {
+        await tx.service.update({
+          where: { id: u.serviceId },
+          data: { commissionRate: u.rate },
+        });
+      }
+    });
+
+    this.invalidateCaches();
     return this.getPublicSnapshot(true);
   }
 

@@ -15,6 +15,7 @@ import { WalletsService } from "../wallets/wallets.service.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
 import type { SoftPayAbonnementDto } from "./dto/softpay-abonnement.dto.js";
 import { collapseDuplicateNameTokens } from "../common/display-name.util.js";
+import { arePrestataireOffresEnabled } from "../config/require-jwt-secret.js";
 
 @Injectable()
 export class AbonnementsService {
@@ -202,10 +203,24 @@ export class AbonnementsService {
    * Abonnement gratuit si le prestataire n'en a pas d'actif
    * (inscription, activation / vérification admin, ou rattrapage login).
    * Ne remplace pas un abonnement déjà valide.
+   *
+   * Tant que OFFRES_PRESTATAIRE_ENABLED=false : renouvelable (phase gratuite).
+   * Quand les offres sont activées : un seul essai par prestataire.
    */
   async grantEssaiGratuit(userId: string) {
     const current = await this.getAbonnementCourant(userId).catch(() => null);
     if (current) return current;
+
+    if (arePrestataireOffresEnabled()) {
+      const alreadyHad = await this.prisma.abonnement.findFirst({
+        where: {
+          prestataire: { userId },
+          offre: { code: "essai_gratuit" },
+        },
+        select: { id: true },
+      });
+      if (alreadyHad) return null;
+    }
 
     const offre = await this.prisma.offre.upsert({
       where: { code: "essai_gratuit" },

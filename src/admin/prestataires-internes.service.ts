@@ -5,10 +5,17 @@ import {
 } from "@nestjs/common";
 import { Prisma } from "../../generated/prisma/client.js";
 import { PrismaService } from "../prisma/prisma.service.js";
+import {
+  RhContratsService,
+  type RhContratPatchBody,
+} from "./rh-contrats.service.js";
 
 @Injectable()
 export class PrestatairesInternesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly rhContrats: RhContratsService,
+  ) {}
 
   private mapRow(
     row: {
@@ -23,6 +30,24 @@ export class PrestatairesInternesService {
       createdAt: Date;
       updatedAt: Date;
       service?: { id: string; libelle: string } | null;
+      salaireMensuel?: Prisma.Decimal | null;
+      dateNaissance?: Date | null;
+      lieuNaissance?: string | null;
+      adresse?: string | null;
+      pieceIdentite?: string | null;
+      typeContrat?: string | null;
+      dateFinCdd?: Date | null;
+      periodeEssai?: string | null;
+      horaires?: string | null;
+      indemnites?: string | null;
+      avantages?: string | null;
+      modePaiement?: string | null;
+      contratUrl?: string | null;
+      contratSigneUrl?: string | null;
+      contratSignatureToken?: string | null;
+      contratEnvoyeAt?: Date | null;
+      contratSigneAt?: Date | null;
+      signatureUrl?: string | null;
     },
     counts?: { affectees: number; enCours: number },
   ) {
@@ -45,6 +70,29 @@ export class PrestatairesInternesService {
       /// Explicit: salariés MS, pas de wallet / pas de compte app.
       type: "INTERNE" as const,
       hasWallet: false,
+      ...this.rhContrats.serializeContratFields({
+        salaireMensuel: row.salaireMensuel ?? null,
+        dateNaissance: row.dateNaissance ?? null,
+        lieuNaissance: row.lieuNaissance ?? null,
+        adresse: row.adresse ?? null,
+        pieceIdentite: row.pieceIdentite ?? null,
+        typeContrat: row.typeContrat ?? null,
+        dateFinCdd: row.dateFinCdd ?? null,
+        periodeEssai: row.periodeEssai ?? null,
+        horaires: row.horaires ?? null,
+        indemnites: row.indemnites ?? null,
+        avantages: row.avantages ?? null,
+        modePaiement: row.modePaiement ?? null,
+        contratUrl: row.contratUrl ?? null,
+        contratSigneUrl: row.contratSigneUrl ?? null,
+        contratSignatureToken: row.contratSignatureToken ?? null,
+        contratEnvoyeAt: row.contratEnvoyeAt ?? null,
+        contratSigneAt: row.contratSigneAt ?? null,
+        signatureUrl: row.signatureUrl ?? null,
+        displayName: row.displayName,
+        startedAt: row.startedAt,
+        telephone: row.telephone,
+      }),
     };
   }
 
@@ -180,7 +228,7 @@ export class PrestatairesInternesService {
       serviceId?: string | null;
       quartier?: string | null;
       actif?: boolean;
-    },
+    } & RhContratPatchBody,
   ) {
     const current = await this.prisma.prestataireInterne.findUnique({
       where: { id },
@@ -188,7 +236,11 @@ export class PrestatairesInternesService {
     });
     if (!current) throw new NotFoundException("Prestataire interne introuvable");
 
-    const data: Prisma.PrestataireInterneUpdateInput = {};
+    const data: Prisma.PrestataireInterneUpdateInput = {
+      ...(this.rhContrats.buildContratPatch(
+        body,
+      ) as Prisma.PrestataireInterneUpdateInput),
+    };
     if (body.displayName !== undefined) {
       const displayName = String(body.displayName).trim();
       if (!displayName) {

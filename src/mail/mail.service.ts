@@ -127,31 +127,53 @@ export class MailService {
     }
   }
 
+  private getAdminNotifyEmail(): string | null {
+    const raw =
+      process.env.ADMIN_NOTIFY_EMAIL?.trim() ||
+      process.env.SMTP_USER?.trim() ||
+      "";
+    return raw || null;
+  }
+
   async sendSouscriptionRecue(params: {
     to: string;
     representant: string;
     entrepriseNom: string;
     offreName: string;
     reference: string;
+    suiviPassword?: string;
   }): Promise<boolean> {
     const prenom = params.representant.trim() || "bonjour";
-    const subject = `Demande reçue — Offre ${params.offreName} (${params.reference})`;
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const suiviUrl = `${site}/suivi-souscription`;
+    const subject = `Dossier reçu — Offre ${params.offreName} (${params.reference})`;
+    const passwordBlock = params.suiviPassword
+      ? `
+      <div style="margin:0 0 18px;border-radius:14px;border:1px solid #DDE3FF;background:#F8F9FC;padding:14px 16px;">
+        <p style="margin:0;font-size:12px;color:#8B8EA3;font-weight:700;text-transform:uppercase;letter-spacing:.06em;">Mot de passe de suivi</p>
+        <p style="margin:6px 0 0;font-size:18px;font-weight:800;color:#020B51;font-family:ui-monospace,Menlo,Consolas,monospace;">${this.escape(params.suiviPassword)}</p>
+        <p style="margin:10px 0 0;font-size:13px;color:#4A5072;line-height:1.5;">Conservez-le : il permet de suivre votre dossier sur <a href="${this.escape(suiviUrl)}" style="color:#2F6BFF;font-weight:700;">${this.escape(suiviUrl)}</a>.</p>
+      </div>`
+      : "";
     const body = `
       <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
       <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
-        Nous avons bien reçu la demande de souscription de
+        Nous avons bien reçu le dossier de souscription de
         <strong>${this.escape(params.entrepriseNom)}</strong>
-        pour l’offre <strong>${this.escape(params.offreName)}</strong>.
+        pour l’offre <strong>${this.escape(params.offreName)}</strong>
+        (bon de commande, NINEA, RCCM et pièce d’identité).
       </p>
       <p style="margin:0 0 18px;font-size:15px;line-height:1.6;">
-        Notre équipe étudie votre dossier sous <strong>48 h ouvrées</strong>.
-        Dès validation, vous recevrez un second e-mail d’ouverture de compte
-        avec vos identifiants pour accéder à l’espace entreprise Mille Services.
+        Votre dossier est passé en <strong>étude</strong>. Notre équipe examine
+        vos documents sous <strong>48 h ouvrées</strong>. Vous pourrez suivre
+        l’avancement, remplacer un document rejeté et signer le contrat depuis
+        l’espace de suivi.
       </p>
       <div style="margin:0 0 18px;border-radius:14px;border:1px solid #DDE3FF;background:#F8F9FC;padding:14px 16px;">
-        <p style="margin:0;font-size:12px;color:#8B8EA3;font-weight:700;text-transform:uppercase;letter-spacing:.06em;">Référence</p>
+        <p style="margin:0;font-size:12px;color:#8B8EA3;font-weight:700;text-transform:uppercase;letter-spacing:.06em;">Numéro de dossier</p>
         <p style="margin:6px 0 0;font-size:20px;font-weight:800;color:#020B51;letter-spacing:.04em;">${this.escape(params.reference)}</p>
       </div>
+      ${passwordBlock}
       <p style="margin:0;font-size:15px;line-height:1.6;color:#4A5072;">
         Merci de votre confiance.<br/>L’équipe Mille Services
       </p>
@@ -159,20 +181,220 @@ export class MailService {
     const text = [
       `Bonjour ${prenom},`,
       "",
-      `Nous avons bien reçu la demande de souscription de ${params.entrepriseNom} pour l'offre ${params.offreName}.`,
+      `Nous avons bien reçu le dossier de souscription de ${params.entrepriseNom} pour l'offre ${params.offreName}.`,
       "Notre équipe étudie votre dossier sous 48 h ouvrées.",
-      "Dès validation, vous recevrez un e-mail d'ouverture de compte avec vos identifiants.",
       "",
-      `Référence : ${params.reference}`,
+      `Numéro de dossier : ${params.reference}`,
+      params.suiviPassword
+        ? `Mot de passe de suivi : ${params.suiviPassword}`
+        : "",
+      `Suivi : ${suiviUrl}`,
       "",
       "L'équipe Mille Services",
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     return this.sendMail({
       to: params.to,
       subject,
-      html: this.wrapHtml("Votre demande est bien reçue", body),
+      html: this.wrapHtml("Votre dossier est bien reçu", body),
       text,
+    });
+  }
+
+  async sendSouscriptionDocumentRejete(params: {
+    to: string;
+    representant: string;
+    entrepriseNom: string;
+    reference: string;
+    documentLabel: string;
+    motif: string;
+  }): Promise<boolean> {
+    const prenom = params.representant.trim() || "bonjour";
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const suiviUrl = `${site}/suivi-souscription`;
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Pour le dossier <strong>${this.escape(params.reference)}</strong>
+        (${this.escape(params.entrepriseNom)}), le document
+        <strong>${this.escape(params.documentLabel)}</strong> a été rejeté.
+      </p>
+      <div style="margin:0 0 18px;border-radius:14px;border:1px solid #F5D0A9;background:#FFF8F0;padding:14px 16px;">
+        <p style="margin:0 0 6px;font-size:12px;font-weight:700;color:#8B8EA3;text-transform:uppercase;letter-spacing:.04em;">Motif</p>
+        <p style="margin:0;font-size:14px;line-height:1.55;color:#7A4A10;">${this.escape(params.motif)}</p>
+      </div>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Remplacez ce document depuis l’espace de suivi :
+        <a href="${this.escape(suiviUrl)}" style="color:#2F6BFF;font-weight:700;">${this.escape(suiviUrl)}</a>
+      </p>
+    `;
+    return this.sendMail({
+      to: params.to,
+      subject: `Document rejeté — ${params.documentLabel} (${params.reference})`,
+      html: this.wrapHtml("Document à remplacer", body),
+      text: [
+        `Bonjour ${prenom},`,
+        "",
+        `Document rejeté : ${params.documentLabel} (${params.reference}).`,
+        `Motif : ${params.motif}`,
+        `Suivi : ${suiviUrl}`,
+      ].join("\n"),
+    });
+  }
+
+  async sendSouscriptionDocsDemandes(params: {
+    to: string;
+    representant: string;
+    entrepriseNom: string;
+    reference: string;
+    motif: string;
+  }): Promise<boolean> {
+    const prenom = params.representant.trim() || "bonjour";
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const suiviUrl = `${site}/suivi-souscription`;
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Pour le dossier <strong>${this.escape(params.reference)}</strong>
+        (${this.escape(params.entrepriseNom)}), merci de mettre à jour certains documents.
+      </p>
+      <div style="margin:0 0 18px;border-radius:14px;border:1px solid #F5D0A9;background:#FFF8F0;padding:14px 16px;">
+        <p style="margin:0;font-size:14px;line-height:1.55;color:#7A4A10;">${this.escape(params.motif)}</p>
+      </div>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Connectez-vous à l’espace de suivi avec votre numéro de dossier et votre mot de passe :
+        <a href="${this.escape(suiviUrl)}" style="color:#2F6BFF;font-weight:700;">${this.escape(suiviUrl)}</a>
+      </p>
+    `;
+    return this.sendMail({
+      to: params.to,
+      subject: `Documents à corriger — ${params.reference}`,
+      html: this.wrapHtml("Documents à mettre à jour", body),
+      text: `Bonjour ${prenom},\n\nDocuments à corriger pour ${params.reference} :\n${params.motif}\n\nSuivi : ${suiviUrl}\n`,
+    });
+  }
+
+  async sendSouscriptionRefusee(params: {
+    to: string;
+    representant: string;
+    entrepriseNom: string;
+    reference: string;
+    motif: string;
+  }): Promise<boolean> {
+    const prenom = params.representant.trim() || "bonjour";
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Le dossier <strong>${this.escape(params.reference)}</strong>
+        de <strong>${this.escape(params.entrepriseNom)}</strong> a été refusé.
+      </p>
+      <div style="margin:0 0 18px;border-radius:14px;border:1px solid #F5C2C2;background:#FFF5F5;padding:14px 16px;">
+        <p style="margin:0;font-size:14px;line-height:1.55;color:#9B1C1C;">${this.escape(params.motif)}</p>
+      </div>
+    `;
+    return this.sendMail({
+      to: params.to,
+      subject: `Dossier refusé — ${params.reference}`,
+      html: this.wrapHtml("Dossier refusé", body),
+      text: `Bonjour ${prenom},\n\nDossier ${params.reference} refusé.\nMotif : ${params.motif}\n`,
+    });
+  }
+
+  async sendSouscriptionAcceptee(params: {
+    to: string;
+    representant: string;
+    entrepriseNom: string;
+    reference: string;
+  }): Promise<boolean> {
+    const prenom = params.representant.trim() || "bonjour";
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const suiviUrl = `${site}/suivi-souscription`;
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Bonne nouvelle : le dossier <strong>${this.escape(params.reference)}</strong>
+        de <strong>${this.escape(params.entrepriseNom)}</strong> est accepté.
+        Le contrat est en préparation et vous sera bientôt proposé à la signature
+        dans l’espace de suivi.
+      </p>
+      <p style="margin:0;font-size:15px;line-height:1.6;">
+        <a href="${this.escape(suiviUrl)}" style="color:#2F6BFF;font-weight:700;">Ouvrir le suivi</a>
+      </p>
+    `;
+    return this.sendMail({
+      to: params.to,
+      subject: `Dossier accepté — ${params.reference}`,
+      html: this.wrapHtml("Dossier accepté", body),
+      text: `Bonjour ${prenom},\n\nDossier ${params.reference} accepté. Suivi : ${suiviUrl}\n`,
+    });
+  }
+
+  async sendSouscriptionContratEnvoye(params: {
+    to: string;
+    representant: string;
+    entrepriseNom: string;
+    reference: string;
+  }): Promise<boolean> {
+    const prenom = params.representant.trim() || "bonjour";
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const suiviUrl = `${site}/suivi-souscription`;
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Le contrat pour le dossier <strong>${this.escape(params.reference)}</strong>
+        (${this.escape(params.entrepriseNom)}) est disponible.
+        Connectez-vous à l’espace de suivi pour le signer électroniquement.
+      </p>
+      <p style="margin:0;font-size:15px;line-height:1.6;">
+        <a href="${this.escape(suiviUrl)}" style="color:#2F6BFF;font-weight:700;">Signer le contrat</a>
+      </p>
+    `;
+    return this.sendMail({
+      to: params.to,
+      subject: `Contrat à signer — ${params.reference}`,
+      html: this.wrapHtml("Contrat à signer", body),
+      text: `Bonjour ${prenom},\n\nContrat disponible pour ${params.reference}. Signature : ${suiviUrl}\n`,
+    });
+  }
+
+  async sendAdminContratSigne(params: {
+    reference: string;
+    entrepriseNom: string;
+    representant: string;
+    signatureNom: string;
+    email: string;
+  }): Promise<boolean> {
+    const to = this.getAdminNotifyEmail();
+    if (!to) {
+      this.logger.warn(
+        "ADMIN_NOTIFY_EMAIL / SMTP_USER manquant : notif signature non envoyée.",
+      );
+      return false;
+    }
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Le contrat du dossier <strong>${this.escape(params.reference)}</strong>
+        a été signé électroniquement.
+      </p>
+      <ul style="margin:0 0 14px;padding-left:18px;font-size:14px;line-height:1.6;color:#4A5072;">
+        <li>Entreprise : ${this.escape(params.entrepriseNom)}</li>
+        <li>Représentant : ${this.escape(params.representant)}</li>
+        <li>Signataire : ${this.escape(params.signatureNom)}</li>
+        <li>E-mail : ${this.escape(params.email)}</li>
+      </ul>
+      <p style="margin:0;font-size:14px;">
+        Vous pouvez maintenant activer l’espace entreprise dans le back-office.
+      </p>
+      <p style="margin:12px 0 0;font-size:13px;color:#8B8EA3;">${this.escape(site)}/admin/souscriptions-entreprises</p>
+    `;
+    return this.sendMail({
+      to,
+      subject: `[Admin] Contrat signé — ${params.reference}`,
+      html: this.wrapHtml("Contrat signé", body),
+      text: `Contrat signé — ${params.reference} / ${params.entrepriseNom} / ${params.signatureNom}`,
     });
   }
 

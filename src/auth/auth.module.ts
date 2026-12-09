@@ -9,6 +9,9 @@ import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { WalletsModule } from "../wallets/wallets.module.js";
 import { PointsModule } from "../points/points.module.js";
 import { NotificationsModule } from "../notifications/notifications.module.js";
+import { MailModule } from "../mail/mail.module.js";
+import { SmsModule } from "../sms/sms.module.js";
+import { requireJwtSecret } from "../config/require-jwt-secret.js";
 
 @Module({
   imports: [
@@ -16,11 +19,15 @@ import { NotificationsModule } from "../notifications/notifications.module.js";
     AbonnementsModule,
     WalletsModule,
     PointsModule,
+    MailModule,
+    SmsModule,
     forwardRef(() => NotificationsModule),
     PassportModule.register({ defaultStrategy: "jwt" }),
-    JwtModule.register({
-      secret: process.env.JWT_SECRET || "change-me-in-production",
-      signOptions: { expiresIn: "24h" },
+    JwtModule.registerAsync({
+      useFactory: () => ({
+        secret: requireJwtSecret(),
+        signOptions: { expiresIn: "24h" },
+      }),
     }),
   ],
   controllers: [AuthController],

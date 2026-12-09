@@ -18,7 +18,8 @@ import {
 } from "../../generated/prisma/client.js";
 import type { RegisterDto } from "./dto/register.dto.js";
 import type { LoginDto } from "./dto/login.dto.js";
-import type { ForgotPasswordDto } from "./dto/forgot-password.dto.js";
+import type { ForgotPasswordRequestDto } from "./dto/forgot-password-request.dto.js";
+import type { ForgotPasswordConfirmDto } from "./dto/forgot-password-confirm.dto.js";
 import type { UpdateParticulierDto } from "./dto/update-particulier.dto.js";
 import type { CreateAdresseDto } from "./dto/create-adresse.dto.js";
 import { GeocodingService } from "../geocoding/geocoding.service.js";
@@ -26,10 +27,16 @@ import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { PointsService } from "../points/points.service.js";
 import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
+import { MailService } from "../mail/mail.service.js";
+import { YasSmsService } from "../sms/yas-sms.service.js";
+import { randomInt } from "crypto";
 import {
   buildPrestataireNomComplet,
   collapseDuplicateNameTokens,
 } from "../common/display-name.util.js";
+
+const PASSWORD_RESET_GENERIC_MSG =
+  "Si un compte correspond, un code de vérification a été envoyé.";
 
 @Injectable()
 export class AuthService {
@@ -43,6 +50,8 @@ export class AuthService {
     private readonly walletsService: WalletsService,
     private readonly points: PointsService,
     private readonly retention: RetentionNotificationsService,
+    private readonly mail: MailService,
+    private readonly sms: YasSmsService,
   ) {}
 
   /**
@@ -588,10 +597,18 @@ export class AuthService {
     }
     const user = await this.findUserWithProfilesForLogin(dto);
     if (!user) {
+      // Même message qu’un mauvais mot de passe (sécurité), mais log distinct pour le debug.
+      this.logger.warn(
+        `login échec: compte introuvable (role=${dto.role}, email=${dto.email?.trim().toLowerCase() || "—"}, tel=${dto.telephone ? "oui" : "non"})`,
+      );
       throw new UnauthorizedException("Identifiant ou mot de passe incorrect");
     }
-    const ok = await bcrypt.compare(dto.password, user.passwordHash);
+    const password = String(dto.password || "").trim();
+    const ok = await bcrypt.compare(password, user.passwordHash);
     if (!ok) {
+      this.logger.warn(
+        `login échec: mot de passe incorrect (userId=${user.id}, role=${dto.role})`,
+      );
       throw new UnauthorizedException("Identifiant ou mot de passe incorrect");
     }
 
@@ -717,11 +734,18 @@ export class AuthService {
     };
   }
 
-  async forgotPassword(dto: ForgotPasswordDto) {
+  rejectLegacyForgotPassword(): never {
+    throw new BadRequestException(
+      "Ce flux n’est plus supporté. Demandez un code via /auth/forgot-password/request puis confirmez avec /auth/forgot-password/confirm.",
+    );
+  }
+
+  async requestPasswordReset(dto: ForgotPasswordRequestDto) {
     const email = dto.email.trim().toLowerCase();
     const telephoneNorm = this.normalizePhoneDigits(dto.telephone);
     if (telephoneNorm.length < 8) {
-      throw new BadRequestException("Numéro de téléphone invalide");
+      // Même message générique pour ne pas énumérer les comptes.
+      return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
     }
 
     const user = await this.prisma.user.findUnique({
@@ -729,33 +753,125 @@ export class AuthService {
       include: { particulier: true, prestataire: true },
     });
 
-    if (!user) {
-      throw new BadRequestException(
-        "Aucun compte trouvé avec cet email et ce numéro de téléphone",
-      );
+    const phones = user
+      ? [
+          this.normalizePhoneDigits(user.particulier?.telephone ?? undefined),
+          this.normalizePhoneDigits(user.prestataire?.telephone ?? undefined),
+        ].filter((x) => x.length > 0)
+      : [];
+    const hasMatch =
+      !!user &&
+      phones.some((phone) => this.phonesMatch(phone, telephoneNorm));
+
+    if (!hasMatch || !user) {
+      return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
     }
 
-    const phones = [
-      this.normalizePhoneDigits(user.particulier?.telephone ?? undefined),
-      this.normalizePhoneDigits(user.prestataire?.telephone ?? undefined),
-    ].filter((x) => x.length > 0);
-    const hasMatch = phones.some((phone) =>
-      this.phonesMatch(phone, telephoneNorm),
-    );
-
-    if (!hasMatch) {
-      throw new BadRequestException(
-        "Aucun compte trouvé avec cet email et ce numéro de téléphone",
-      );
-    }
-
-    const passwordHash = await bcrypt.hash(dto.newPassword, 10);
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { passwordHash },
+    // Invalide les challenges précédents non consommés.
+    await this.prisma.passwordResetOtp.updateMany({
+      where: { userId: user.id, consumedAt: null },
+      data: { consumedAt: new Date() },
     });
 
-    return { success: true, message: "Mot de passe mis à jour avec succès" };
+    const code = String(randomInt(100_000, 1_000_000));
+    const codeHash = await bcrypt.hash(code, 10);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await this.prisma.passwordResetOtp.create({
+      data: {
+        userId: user.id,
+        email,
+        phoneNorm: telephoneNorm,
+        codeHash,
+        expiresAt,
+      },
+    });
+
+    const smsText = `Mille Services : votre code de réinitialisation est ${code}. Valable 10 minutes.`;
+    const phoneForSms =
+      user.particulier?.telephone || user.prestataire?.telephone || dto.telephone;
+    const smsOk = await this.sms.send(phoneForSms, smsText).catch(() => false);
+    const mailOk = await this.mail
+      .sendMail({
+        to: email,
+        subject: "Code de réinitialisation — Mille Services",
+        html: `<p>Votre code de réinitialisation est <strong>${code}</strong>.</p><p>Il est valable 10 minutes. Si vous n’êtes pas à l’origine de cette demande, ignorez cet e-mail.</p>`,
+      })
+      .catch(() => false);
+
+    if (!smsOk && !mailOk) {
+      this.logger.warn(
+        `Password reset OTP non délivré (sms+mail) pour userId=${user.id}`,
+      );
+      if (process.env.NODE_ENV !== "production") {
+        this.logger.warn(`[dev] OTP reset password: ${code}`);
+      }
+    }
+
+    return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
+  }
+
+  async confirmPasswordReset(dto: ForgotPasswordConfirmDto) {
+    const email = dto.email.trim().toLowerCase();
+    const telephoneNorm = this.normalizePhoneDigits(dto.telephone);
+    const code = String(dto.code || "").trim();
+    const newPassword = String(dto.newPassword || "").trim();
+
+    if (telephoneNorm.length < 8 || code.length !== 6 || newPassword.length < 8) {
+      throw new BadRequestException("Code ou informations invalides");
+    }
+
+    const challenge = await this.prisma.passwordResetOtp.findFirst({
+      where: {
+        email,
+        phoneNorm: telephoneNorm,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (!challenge) {
+      throw new BadRequestException("Code invalide ou expiré");
+    }
+
+    if (challenge.attempts >= 5) {
+      await this.prisma.passwordResetOtp.update({
+        where: { id: challenge.id },
+        data: { consumedAt: new Date() },
+      });
+      throw new BadRequestException("Trop de tentatives. Redemandez un code.");
+    }
+
+    const ok = await bcrypt.compare(code, challenge.codeHash);
+    if (!ok) {
+      await this.prisma.passwordResetOtp.update({
+        where: { id: challenge.id },
+        data: { attempts: { increment: 1 } },
+      });
+      throw new BadRequestException("Code invalide ou expiré");
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: challenge.userId },
+        data: { passwordHash },
+      }),
+      this.prisma.passwordResetOtp.update({
+        where: { id: challenge.id },
+        data: { consumedAt: new Date() },
+      }),
+      this.prisma.passwordResetOtp.updateMany({
+        where: { userId: challenge.userId, consumedAt: null },
+        data: { consumedAt: new Date() },
+      }),
+    ]);
+
+    return {
+      success: true,
+      message: "Mot de passe mis à jour avec succès",
+    };
   }
 
   async refresh(refreshToken: string) {
@@ -1247,6 +1363,7 @@ export class AuthService {
     particulier?: Record<string, unknown> | null;
     prestataire?: Record<string, unknown> | null;
     entreprise?: Record<string, unknown> | null;
+    superviseur?: Record<string, unknown> | null;
   }) {
     const mapProfile = (p: Record<string, unknown> | null | undefined) => {
       if (!p) return undefined;
@@ -1280,6 +1397,22 @@ export class AuthService {
             slug: String(user.entreprise.slug ?? ""),
             actif: Boolean(user.entreprise.actif),
             offreId: (user.entreprise.offreId as string | null | undefined) ?? null,
+          }
+        : undefined,
+      superviseur: user.superviseur
+        ? {
+            id: String(user.superviseur.id ?? ""),
+            displayName: String(user.superviseur.displayName ?? ""),
+            telephone:
+              (user.superviseur.telephone as string | null | undefined) ?? null,
+            actif: Boolean(user.superviseur.actif),
+            disponible:
+              user.superviseur.disponible === undefined
+                ? true
+                : Boolean(user.superviseur.disponible),
+            zones: Array.isArray(user.superviseur.zones)
+              ? (user.superviseur.zones as string[])
+              : [],
           }
         : undefined,
     };

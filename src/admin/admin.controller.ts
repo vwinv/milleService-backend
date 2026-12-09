@@ -44,6 +44,10 @@ import { AdminAuditService } from "./admin-audit.service.js";
 import { AdminAuditInterceptor } from "./admin-audit.interceptor.js";
 import { SuperviseursService } from "./superviseurs.service.js";
 import { PrestatairesInternesService } from "./prestataires-internes.service.js";
+import { LegalSettingsService } from "./legal-settings.service.js";
+import { RhContratsService } from "./rh-contrats.service.js";
+import type { RhContratPatchBody } from "./rh-contrats.service.js";
+import { RhSalairesService } from "./rh-salaires.service.js";
 import {
   normalizeSenegalMsisdn,
   samirOperatorFromWithdrawalMethod,
@@ -54,6 +58,7 @@ import {
   PrestataireWalletStatut,
   Prisma,
   Role,
+  ServiceAudience,
   StatutDocument,
   StatutEntrepriseDemande,
   StatutFactureEntreprise,
@@ -179,8 +184,48 @@ export class AdminController {
     private readonly audit: AdminAuditService,
     private readonly superviseurs: SuperviseursService,
     private readonly prestatairesInternes: PrestatairesInternesService,
+    private readonly rhContrats: RhContratsService,
+    private readonly rhSalaires: RhSalairesService,
     private readonly sms: YasSmsService,
+    private readonly legalSettings: LegalSettingsService,
   ) {}
+
+  @Get("rh/salaires")
+  getRhSalaires(@Query("periode") periode?: string) {
+    return this.rhSalaires.getStatus(periode);
+  }
+
+  @Post("rh/salaires/payer")
+  payerRhSalaires(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Body() body?: { periode?: string; force?: boolean },
+  ) {
+    return this.rhSalaires.payerTous({
+      periode: body?.periode,
+      force: body?.force === true,
+      paidByUserId: admin?.userId ?? null,
+    });
+  }
+
+  @Get("legal-settings")
+  getLegalSettings() {
+    return this.legalSettings.getSettings();
+  }
+
+  @Patch("legal-settings")
+  updateLegalSettings(
+    @CurrentUser() admin: CurrentUserPayload,
+    @Body()
+    body: {
+      siege?: string;
+      rccm?: string;
+      ninea?: string;
+      representant?: string;
+      fonction?: string;
+    },
+  ) {
+    return this.legalSettings.updateSettings(body ?? {}, admin?.userId ?? null);
+  }
 
   @Get("prestataires-internes")
   listPrestatairesInternes(
@@ -226,9 +271,32 @@ export class AdminController {
       serviceId?: string | null;
       quartier?: string | null;
       actif?: boolean;
-    },
+    } & RhContratPatchBody,
   ) {
     return this.prestatairesInternes.update(id, body);
+  }
+
+  @Post("prestataires-internes/:id/contrat/generer")
+  genererContratPrestataireInterne(@Param("id") id: string) {
+    return this.rhContrats.generer("PRESTATAIRE_INTERNE", id);
+  }
+
+  @Post("prestataires-internes/:id/contrat/lien-signature")
+  lienSignaturePrestataireInterne(@Param("id") id: string) {
+    return this.rhContrats.creerLienSignature("PRESTATAIRE_INTERNE", id);
+  }
+
+  @Post("prestataires-internes/:id/contrat/upload-signe")
+  uploadContratSignePrestataireInterne(
+    @Param("id") id: string,
+    @Body() body: { url?: string },
+  ) {
+    return this.rhContrats.uploadSigne("PRESTATAIRE_INTERNE", id, body ?? {});
+  }
+
+  @Post("prestataires-internes/:id/contrat/apposer-signature")
+  apposerSignaturePrestataireInterne(@Param("id") id: string) {
+    return this.rhContrats.apposerSignature("PRESTATAIRE_INTERNE", id);
   }
 
   @Delete("prestataires-internes/:id")
@@ -280,9 +348,32 @@ export class AdminController {
       zones?: string[];
       actif?: boolean;
       startedAt?: string | null;
-    },
+    } & RhContratPatchBody,
   ) {
     return this.superviseurs.update(id, body);
+  }
+
+  @Post("superviseurs/:id/contrat/generer")
+  genererContratSuperviseur(@Param("id") id: string) {
+    return this.rhContrats.generer("SUPERVISEUR", id);
+  }
+
+  @Post("superviseurs/:id/contrat/lien-signature")
+  lienSignatureSuperviseur(@Param("id") id: string) {
+    return this.rhContrats.creerLienSignature("SUPERVISEUR", id);
+  }
+
+  @Post("superviseurs/:id/contrat/upload-signe")
+  uploadContratSigneSuperviseur(
+    @Param("id") id: string,
+    @Body() body: { url?: string },
+  ) {
+    return this.rhContrats.uploadSigne("SUPERVISEUR", id, body ?? {});
+  }
+
+  @Post("superviseurs/:id/contrat/apposer-signature")
+  apposerSignatureSuperviseur(@Param("id") id: string) {
+    return this.rhContrats.apposerSignature("SUPERVISEUR", id);
   }
 
   @Delete("superviseurs/:id")
@@ -1135,7 +1226,16 @@ export class AdminController {
         select: { amountTtc: true, amountPaid: true, statut: true },
       }),
       this.prisma.souscriptionEntreprise.count({
-        where: { statut: StatutSouscriptionEntreprise.RECUE },
+        where: {
+          statut: {
+            in: [
+              StatutSouscriptionEntreprise.EN_ETUDE,
+              StatutSouscriptionEntreprise.RECUE,
+              StatutSouscriptionEntreprise.DOCS_DEMANDES,
+              StatutSouscriptionEntreprise.CONTRAT_SIGNE,
+            ],
+          },
+        },
       }),
       this.prisma.prestation.findMany({
         where: { createdAt: { gte: start, lt: end } },
@@ -1159,7 +1259,30 @@ export class AdminController {
       0,
     );
     const chiffreAffairesHt = Math.round(caParticuliers + caEntreprises);
-    const commissions = Math.round(chiffreAffairesHt * commissionRate);
+
+    // Commissions réalisées = SUM(meta.fee) des encaissements PRESTATION (wallet GENERAL).
+    const generalWallet = await this.prisma.wallet.findFirst({
+      where: { type: WalletType.GENERAL },
+      select: { id: true },
+    });
+    const prestationFeeRows = generalWallet
+      ? await this.prisma.walletTransaction.findMany({
+          where: {
+            walletId: generalWallet.id,
+            type: TransactionType.PRESTATION,
+            createdAt: { gte: start, lt: end },
+          },
+          select: { createdAt: true, meta: true },
+        })
+      : [];
+    const feeFromMeta = (meta: unknown): number => {
+      const m = meta as { fee?: unknown } | null;
+      const n = m && typeof m.fee === "number" ? m.fee : Number(m?.fee);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const commissions = Math.round(
+      prestationFeeRows.reduce((sum, row) => sum + feeFromMeta(row.meta), 0),
+    );
 
     let facturesEnAttenteMontant = 0;
     let facturesEnAttenteCount = 0;
@@ -1219,6 +1342,15 @@ export class AdminController {
       caByMonth.set(k, (caByMonth.get(k) ?? 0) + Number(f.amountHt));
     }
 
+    const commissionsByMonth = new Map<string, number>();
+    for (const row of prestationFeeRows) {
+      const k = monthKey(row.createdAt);
+      commissionsByMonth.set(
+        k,
+        (commissionsByMonth.get(k) ?? 0) + feeFromMeta(row.meta),
+      );
+    }
+
     const labels: string[] = [];
     const demandesSeries: number[] = [];
     const caSeries: number[] = [];
@@ -1233,7 +1365,7 @@ export class AdminController {
       );
       demandesSeries.push(demandesByMonth.get(k) ?? 0);
       caSeries.push(ca);
-      commissionsSeries.push(Math.round(ca * commissionRate));
+      commissionsSeries.push(Math.round(commissionsByMonth.get(k) ?? 0));
     }
 
     return {
@@ -1421,7 +1553,11 @@ export class AdminController {
         select: { meta: true },
       }),
       this.prisma.walletTransaction.aggregate({
-        where: { type: TransactionType.RETRAIT_PLATEFORME },
+        where: {
+          type: {
+            in: [TransactionType.RETRAIT_PLATEFORME, TransactionType.SALAIRE_RH],
+          },
+        },
         _sum: { amount: true },
       }),
     ]);
@@ -3394,6 +3530,31 @@ export class AdminController {
     };
   }
 
+  private parseServiceAudience(
+    value: unknown,
+    { required = false }: { required?: boolean } = {},
+  ): ServiceAudience | undefined {
+    if (value === undefined || value === null || value === "") {
+      if (required) {
+        throw new BadRequestException(
+          "Audience requise : DOMESTIQUE, PROFESSIONNEL ou LES_DEUX.",
+        );
+      }
+      return undefined;
+    }
+    const raw = String(value).trim().toUpperCase();
+    if (
+      raw === ServiceAudience.DOMESTIQUE ||
+      raw === ServiceAudience.PROFESSIONNEL ||
+      raw === ServiceAudience.LES_DEUX
+    ) {
+      return raw as ServiceAudience;
+    }
+    throw new BadRequestException(
+      "Audience invalide. Valeurs : DOMESTIQUE, PROFESSIONNEL, LES_DEUX.",
+    );
+  }
+
   /** Liste des métiers (services) avec nombre de prestataires liés (ligne PrestataireService). */
   @Get("services")
   async getServicesForAdmin() {
@@ -3405,6 +3566,7 @@ export class AdminController {
         libelle: true,
         slug: true,
         icone: true,
+        audience: true,
         actif: true,
         commissionRate: true,
         createdAt: true,
@@ -3423,6 +3585,7 @@ export class AdminController {
           libelle: s.libelle,
           slug: s.slug,
           icone: s.icone,
+          audience: s.audience,
           actif: s.actif,
           commissionRate: override,
           effectiveCommissionRate: override ?? settings.defaultRate,
@@ -3440,6 +3603,7 @@ export class AdminController {
     body: {
       libelle?: string;
       icone?: string | null;
+      audience?: string;
       prestations?: string[] | string;
     },
   ) {
@@ -3448,6 +3612,8 @@ export class AdminController {
       throw new BadRequestException("Libellé requis");
     }
     const icone = this.normalizeServiceIcone(body?.icone);
+    const audience =
+      this.parseServiceAudience(body?.audience) ?? ServiceAudience.LES_DEUX;
     const base = this.slugifyServiceLabel(libelle);
     const slug = await this.ensureUniqueServiceSlug(base);
     const prestationLibelles = this.normalizeCatalogueLibelles(body?.prestations);
@@ -3458,6 +3624,7 @@ export class AdminController {
           libelle,
           slug,
           icone,
+          audience,
           tarifs: null,
           actif: true,
         },
@@ -3466,6 +3633,7 @@ export class AdminController {
           libelle: true,
           slug: true,
           icone: true,
+          audience: true,
           actif: true,
           createdAt: true,
         },
@@ -3509,6 +3677,7 @@ export class AdminController {
       libelle: created.libelle,
       slug: created.slug,
       icone: created.icone,
+      audience: created.audience,
       actif: created.actif,
       createdAt: created.createdAt.toISOString(),
       prestatairesCount: created.prestatairesCount,
@@ -3744,6 +3913,7 @@ export class AdminController {
       actif?: boolean;
       libelle?: string;
       icone?: string | null;
+      audience?: string;
       /** Fraction 0–1, pourcentage 0–100, ou null pour revenir au taux global. */
       commissionRate?: number | string | null;
     },
@@ -3770,6 +3940,7 @@ export class AdminController {
       libelle?: string;
       slug?: string;
       icone?: string | null;
+      audience?: ServiceAudience;
       commissionRate?: Prisma.Decimal | null;
     } = {};
     if (typeof body.actif === "boolean") {
@@ -3786,6 +3957,11 @@ export class AdminController {
     }
     if (body.icone !== undefined) {
       data.icone = this.normalizeServiceIcone(body.icone);
+    }
+    if (body.audience !== undefined) {
+      data.audience = this.parseServiceAudience(body.audience, {
+        required: true,
+      });
     }
     if (body.commissionRate !== undefined) {
       if (body.commissionRate === null || body.commissionRate === "") {
@@ -3807,17 +3983,22 @@ export class AdminController {
         libelle: true,
         slug: true,
         icone: true,
+        audience: true,
         actif: true,
         commissionRate: true,
         createdAt: true,
         _count: { select: { prestataires: true, catalogue: true } },
       },
     });
+    if (body.commissionRate !== undefined) {
+      this.commission.invalidateCaches();
+    }
     return {
       id: updated.id,
       libelle: updated.libelle,
       slug: updated.slug,
       icone: updated.icone,
+      audience: updated.audience,
       actif: updated.actif,
       commissionRate:
         updated.commissionRate != null

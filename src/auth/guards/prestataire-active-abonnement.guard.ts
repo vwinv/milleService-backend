@@ -7,15 +7,19 @@ import {
 import { PrismaService } from "../../prisma/prisma.service.js";
 import { StatutAbonnement } from "../../../generated/prisma/client.js";
 import type { CurrentUserPayload } from "../decorators/current-user.decorator.js";
+import { arePrestataireOffresEnabled } from "../../config/require-jwt-secret.js";
 
 /**
  * Bloque les prestataires sans abonnement actif (wallet, prestations métier, etc.).
+ * Désactivé tant que OFFRES_PRESTATAIRE_ENABLED n’est pas true (phase gratuite).
  */
 @Injectable()
 export class PrestataireActiveAbonnementGuard implements CanActivate {
   constructor(private readonly prisma: PrismaService) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    if (!arePrestataireOffresEnabled()) return true;
+
     const req = context.switchToHttp().getRequest();
     const user = req.user as CurrentUserPayload | undefined;
     if (!user || user.role !== "PRESTATAIRE") return true;

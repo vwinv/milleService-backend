@@ -1,19 +1,32 @@
 import {
   IsBoolean,
+  IsDefined,
   IsEmail,
   IsOptional,
   IsString,
   MinLength,
+  ValidateNested,
 } from "class-validator";
+import { Type } from "class-transformer";
+
+export class SouscriptionDocumentInputDto {
+  @IsString()
+  @MinLength(8)
+  url!: string;
+
+  @IsOptional()
+  @IsString()
+  fileName?: string;
+}
 
 export class CreerSouscriptionEntrepriseDto {
   @IsString()
   @MinLength(1)
-  offreCode: string;
+  offreCode!: string;
 
   @IsString()
   @MinLength(1)
-  entrepriseNom: string;
+  entrepriseNom!: string;
 
   @IsOptional()
   @IsString()
@@ -21,22 +34,30 @@ export class CreerSouscriptionEntrepriseDto {
 
   @IsString()
   @MinLength(1)
-  representant: string;
+  representant!: string;
 
   @IsOptional()
   @IsString()
   fonction?: string;
 
   @IsEmail()
-  email: string;
+  email!: string;
 
   @IsString()
   @MinLength(8)
-  telephone: string;
+  telephone!: string;
 
-  @IsOptional()
   @IsString()
-  adresse?: string;
+  @MinLength(1)
+  adresse!: string;
+
+  @IsString()
+  @MinLength(1)
+  nineaNumero!: string;
+
+  @IsString()
+  @MinLength(1)
+  rccmNumero!: string;
 
   @IsOptional()
   @IsString()
@@ -45,4 +66,24 @@ export class CreerSouscriptionEntrepriseDto {
   @IsOptional()
   @IsBoolean()
   accepteContact?: boolean;
+
+  @IsDefined()
+  @ValidateNested()
+  @Type(() => SouscriptionDocumentInputDto)
+  bonDeCommande!: SouscriptionDocumentInputDto;
+
+  @IsDefined()
+  @ValidateNested()
+  @Type(() => SouscriptionDocumentInputDto)
+  ninea!: SouscriptionDocumentInputDto;
+
+  @IsDefined()
+  @ValidateNested()
+  @Type(() => SouscriptionDocumentInputDto)
+  rccm!: SouscriptionDocumentInputDto;
+
+  @IsDefined()
+  @ValidateNested()
+  @Type(() => SouscriptionDocumentInputDto)
+  pieceIdentite!: SouscriptionDocumentInputDto;
 }

@@ -28,6 +28,7 @@ import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { YasSmsService } from "../sms/yas-sms.service.js";
 import { PointsService } from "../points/points.service.js";
 import { POINT_VALUE_FCFA } from "../points/points.constants.js";
+import { ControlesQualiteService } from "../controles-qualite/controles-qualite.service.js";
 
 @Injectable()
 export class PrestationsService {
@@ -43,6 +44,7 @@ export class PrestationsService {
     private readonly abonnements: AbonnementsService,
     private readonly sms: YasSmsService,
     private readonly points: PointsService,
+    private readonly controlesQualite: ControlesQualiteService,
   ) {}
 
   /**
@@ -699,11 +701,19 @@ export class PrestationsService {
       );
     }
 
+    // Fige le taux de commission au moment de la fin (partage à l’encaissement).
+    await this.wallets.refreshCommissionRate();
+    const rateApplied = this.wallets.splitPrestationAmount(1, {
+      serviceCommissionRate:
+        prestation.prestataireService?.service?.commissionRate ?? null,
+    }).rate;
+
     const updated = await this.prisma.prestation.update({
       where: { id: prestationId },
       data: {
         statut: StatutPrestation.TERMINEE,
         completedAt: new Date(),
+        commissionRateApplied: rateApplied,
       },
       include: {
         particulier: { select: { prenom: true, nom: true, userId: true } },
@@ -720,6 +730,8 @@ export class PrestationsService {
       data: { prestationId: updated.id },
     });
 
+    await this.controlesQualite.onPrestationTermineeSafe(updated.id);
+
     return this.formatPrestation(updated);
   }
 
@@ -727,55 +739,19 @@ export class PrestationsService {
    * Marquer une prestation comme payée (particulier). Statut -> PAYEE.
    * Le prestataire est notifié. (À appeler après intégration paiement.)
    */
+  /** Ancien paiement manuel : ne doit plus créditer sans encaissement PSP. */
+  rejectManualPayment(): never {
+    throw new BadRequestException(
+      "Paiement manuel désactivé. Utilisez le paiement en ligne (Wave / Orange Money / carte).",
+    );
+  }
+
   async marquerPayee(
-    particulierUserId: string,
-    prestationId: string,
-    dto?: PayerPrestationDto,
-  ) {
-    const particulier = await this.prisma.particulier.findUnique({
-      where: { userId: particulierUserId },
-      select: { id: true },
-    });
-    if (!particulier) {
-      throw new BadRequestException("Profil particulier introuvable");
-    }
-
-    const prestation = await this.prisma.prestation.findFirst({
-      where: { id: prestationId, particulierId: particulier.id },
-      include: {
-        prestataire: { include: { user: { select: { id: true } } } },
-        prestataireService: { include: { service: true } },
-        lignes: { orderBy: { createdAt: "asc" } },
-      },
-    });
-    if (!prestation) {
-      throw new BadRequestException("Prestation introuvable");
-    }
-    if (prestation.statut !== StatutPrestation.TERMINEE) {
-      throw new BadRequestException(
-        "Seule une prestation terminée peut être payée",
-      );
-    }
-
-    const rawAmount = this.resolveGrossPaymentAmountFcfa(prestation);
-    if (rawAmount == null || Number.isNaN(rawAmount) || rawAmount <= 0) {
-      throw new BadRequestException("Montant de la prestation introuvable");
-    }
-    await this.points.reserveForPayment(
-      particulierUserId,
-      prestationId,
-      dto?.points ?? 0,
-      rawAmount,
-    );
-
-    const updated = await this.settlePrestationAsPaidInternal(
-      particulierUserId,
-      prestationId,
-      rawAmount,
-      "app_manual",
-    );
-
-    return this.formatPrestation(updated);
+    _particulierUserId: string,
+    _prestationId: string,
+    _dto?: PayerPrestationDto,
+  ): Promise<never> {
+    return this.rejectManualPayment();
   }
 
   /**
@@ -1311,10 +1287,18 @@ export class PrestationsService {
       : undefined;
     // Assure le cache du taux global (admin) avant le split wallet.
     await this.wallets.refreshCommissionRate();
+    const snappedRate =
+      rowForSplit?.commissionRateApplied != null
+        ? Number(rowForSplit.commissionRateApplied)
+        : null;
     const split = this.wallets.splitPrestationAmount(grossAmount, {
       ...splitOpts,
-      serviceCommissionRate:
-        rowForSplit?.prestataireService?.service?.commissionRate ?? null,
+      ...(snappedRate != null && Number.isFinite(snappedRate)
+        ? { rate: Math.min(1, Math.max(0, snappedRate)) }
+        : {
+            serviceCommissionRate:
+              rowForSplit?.prestataireService?.service?.commissionRate ?? null,
+          }),
     });
 
     const { updated, didSettle } = await this.prisma.$transaction(

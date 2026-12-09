@@ -10,7 +10,6 @@ import {
 } from "@nestjs/common";
 import { PrestationsService } from "./prestations.service.js";
 import { CreatePrestationDto } from "./dto/create-prestation.dto.js";
-import { PayerPrestationDto } from "./dto/payer-prestation.dto.js";
 import { InitPrestationPaymentDto } from "./dto/init-prestation-payment.dto.js";
 import { NoterPrestationDto } from "./dto/noter-prestation.dto.js";
 import {
@@ -105,15 +104,15 @@ export class PrestationsController {
     return this.prestations.noter(user.userId, id, dto);
   }
 
+  /**
+   * Ancien endpoint de paiement « manuel » (crédite sans encaissement) — désactivé.
+   * Utiliser /paiement/paydunya/init ou Stripe.
+   */
   @Patch(":id/payer")
   @UseGuards(RolesGuard)
   @Roles("PARTICULIER")
-  marquerPayee(
-    @CurrentUser() user: CurrentUserPayload,
-    @Param("id") id: string,
-    @Body() dto: PayerPrestationDto,
-  ) {
-    return this.prestations.marquerPayee(user.userId, id, dto);
+  marquerPayee() {
+    return this.prestations.rejectManualPayment();
   }
 
   /** Initie un paiement PayDunya (facture + token SoftPay). Réservé au particulier propriétaire. */

@@ -13,7 +13,8 @@ import { LoginDto } from "./dto/login.dto.js";
 import { RefreshTokenDto } from "./dto/refresh-token.dto.js";
 import { UpdateParticulierDto } from "./dto/update-particulier.dto.js";
 import { CreateAdresseDto } from "./dto/create-adresse.dto.js";
-import { ForgotPasswordDto } from "./dto/forgot-password.dto.js";
+import { ForgotPasswordRequestDto } from "./dto/forgot-password-request.dto.js";
+import { ForgotPasswordConfirmDto } from "./dto/forgot-password-confirm.dto.js";
 import { JwtAuthGuard } from "./guards/jwt-auth.guard.js";
 import {
   CurrentUser,
@@ -39,9 +40,25 @@ export class AuthController {
     return this.authService.refresh(dto.refresh_token);
   }
 
+  /** Étape 1 : envoi OTP (SMS + e-mail si disponibles). */
+  @Post("forgot-password/request")
+  requestPasswordReset(@Body() dto: ForgotPasswordRequestDto) {
+    return this.authService.requestPasswordReset(dto);
+  }
+
+  /** Étape 2 : validation OTP + nouveau mot de passe. */
+  @Post("forgot-password/confirm")
+  confirmPasswordReset(@Body() dto: ForgotPasswordConfirmDto) {
+    return this.authService.confirmPasswordReset(dto);
+  }
+
+  /**
+   * Ancien flux (email+tel+newPassword sans OTP) — refusé.
+   * Conservé pour renvoyer un message clair aux anciennes apps.
+   */
   @Post("forgot-password")
-  forgotPassword(@Body() dto: ForgotPasswordDto) {
-    return this.authService.forgotPassword(dto);
+  forgotPasswordLegacy() {
+    return this.authService.rejectLegacyForgotPassword();
   }
 
   /** Désactive le compte de l'utilisateur connecté. */

@@ -6,8 +6,8 @@ export class ServicesController {
   constructor(private readonly servicesService: ServicesService) {}
 
   @Get("populaires")
-  findPopular() {
-    return this.servicesService.findPopular();
+  findPopular(@Query("audience") audience?: string) {
+    return this.servicesService.findPopular(audience);
   }
 
   @Get(":id/prestations")
@@ -16,7 +16,7 @@ export class ServicesController {
   }
 
   @Get()
-  findAll() {
-    return this.servicesService.findAll();
+  findAll(@Query("audience") audience?: string) {
+    return this.servicesService.findAll(audience);
   }
 }

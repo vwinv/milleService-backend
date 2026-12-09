@@ -2,7 +2,7 @@ import {
   BadRequestException,
   Injectable,
 } from "@nestjs/common";
-import { randomInt, randomUUID } from "node:crypto";
+import { randomInt } from "node:crypto";
 import { PrismaService } from "../prisma/prisma.service.js";
 import {
   PointMovementType,
@@ -68,6 +68,12 @@ export class PointsService {
         where: { id: newUserId },
         data: { parraineParId: sponsorId },
       });
+      const sponsor = await tx.user.findUnique({
+        where: { id: sponsorId },
+        select: { role: true },
+      });
+      // Points de parrainage : particuliers uniquement.
+      if (sponsor?.role !== Role.PARTICULIER) return;
       await this.credit(tx, {
         userId: sponsorId,
         points: REFERRAL_POINTS,
@@ -84,33 +90,18 @@ export class PointsService {
     requestedPoints: number,
     grossFcfa: number,
   ) {
+    // Les points ne paient plus les prestations (cadeaux clients à venir).
+    if (Math.floor(requestedPoints) > 0) {
+      throw new BadRequestException(
+        "Les points ne peuvent plus être utilisés pour payer une prestation",
+      );
+    }
     return this.prisma.$transaction(async (tx) => {
       await this.releaseReservation(tx, prestationId);
-      const balance = await this.balanceOf(tx, userId);
-      const payablePoints = Math.floor(grossFcfa / POINT_VALUE_FCFA);
-      const points = Math.max(
-        0,
-        Math.min(
-          Math.floor(requestedPoints),
-          balance,
-          payablePoints,
-        ),
-      );
-      if (points > 0) {
-        await this.debit(tx, {
-          userId,
-          points,
-          type: PointMovementType.PAIEMENT,
-          reference: reservationReference(prestationId),
-          libelle: "Points utilisés pour une prestation",
-          prestationId,
-        });
-      }
-      const discountFcfa = points * POINT_VALUE_FCFA;
       return {
-        points,
-        discountFcfa,
-        amountDue: Math.max(0, grossFcfa - discountFcfa),
+        points: 0,
+        discountFcfa: 0,
+        amountDue: Math.max(0, grossFcfa),
       };
     });
   }
@@ -134,19 +125,12 @@ export class PointsService {
       providerUserId: string;
     },
   ) {
+    // Points fidélité : clients uniquement (pas les prestataires).
     await this.credit(tx, {
       userId: params.clientUserId,
       points: PRESTATION_POINTS,
       type: PointMovementType.PRESTATION,
       reference: `prestation:${params.prestationId}:client`,
-      libelle: "Prestation terminée et payée",
-      prestationId: params.prestationId,
-    });
-    await this.credit(tx, {
-      userId: params.providerUserId,
-      points: PRESTATION_POINTS,
-      type: PointMovementType.PRESTATION,
-      reference: `prestation:${params.prestationId}:prestataire`,
       libelle: "Prestation terminée et payée",
       prestationId: params.prestationId,
     });
@@ -163,7 +147,9 @@ export class PointsService {
       },
     });
     if (!user) throw new BadRequestException("Compte introuvable");
-    const points = user.particulier?.points ?? user.prestataire?.points ?? 0;
+    // Prestataires : plus de programme points. Clients : solde pour cadeaux futurs.
+    const points =
+      user.role === Role.PRESTATAIRE ? 0 : (user.particulier?.points ?? 0);
     let code = user.codeParrainage?.trim() ?? "";
     if (!code) {
       code = await this.generateCode();
@@ -176,7 +162,7 @@ export class PointsService {
       points,
       codeParrainage: code,
       valeurPointFcfa: POINT_VALUE_FCFA,
-      usage: user.role === Role.PRESTATAIRE ? "cadeau" : "paiement",
+      usage: user.role === Role.PRESTATAIRE ? "none" : "cadeau",
     };
   }
 
@@ -206,38 +192,26 @@ export class PointsService {
   }
 
   async listBalances() {
-    const [prestataires, clients] = await Promise.all([
-      this.prisma.prestataire.findMany({
-        orderBy: [{ points: "desc" }, { nom: "asc" }],
-        select: {
-          id: true,
-          nom: true,
-          telephone: true,
-          points: true,
-          user: { select: { codeParrainage: true } },
-        },
-      }),
-      this.prisma.particulier.findMany({
-        orderBy: [{ points: "desc" }, { nom: "asc" }],
-        select: {
-          id: true,
-          nom: true,
-          prenom: true,
-          telephone: true,
-          points: true,
-          user: { select: { codeParrainage: true } },
-        },
-      }),
-    ]);
+    const clients = await this.prisma.particulier.findMany({
+      orderBy: [{ points: "desc" }, { nom: "asc" }],
+      select: {
+        id: true,
+        nom: true,
+        prenom: true,
+        telephone: true,
+        points: true,
+        user: { select: { codeParrainage: true } },
+      },
+    });
     return {
       valeurPointFcfa: POINT_VALUE_FCFA,
-      prestataires: prestataires.map((row) => ({
-        id: row.id,
-        nom: row.nom,
-        telephone: row.telephone,
-        points: row.points,
-        codeParrainage: row.user.codeParrainage,
-      })),
+      prestataires: [] as Array<{
+        id: string;
+        nom: string;
+        telephone: string | null;
+        points: number;
+        codeParrainage: string | null;
+      }>,
       clients: clients.map((row) => ({
         id: row.id,
         nom: `${row.prenom} ${row.nom}`.trim(),
@@ -249,41 +223,13 @@ export class PointsService {
   }
 
   async distributeGift(
-    prestataireId: string,
-    libelle: string,
-    points: number,
+    _prestataireId: string,
+    _libelle: string,
+    _points: number,
   ) {
-    const label = libelle.trim();
-    if (!label) throw new BadRequestException("Décrivez le cadeau");
-    if (!Number.isInteger(points) || points <= 0) {
-      throw new BadRequestException("Nombre de points invalide");
-    }
-    return this.prisma.$transaction(async (tx) => {
-      const prestataire = await tx.prestataire.findUnique({
-        where: { id: prestataireId },
-        select: { id: true, nom: true, points: true, userId: true },
-      });
-      if (!prestataire) {
-        throw new BadRequestException("Prestataire introuvable");
-      }
-      if (prestataire.points < points) {
-        throw new BadRequestException("Points insuffisants");
-      }
-      await this.debit(tx, {
-        userId: prestataire.userId,
-        points,
-        type: PointMovementType.CADEAU,
-        reference: `cadeau:${randomUUID()}`,
-        libelle: label,
-      });
-      return {
-        prestataireId: prestataire.id,
-        nom: prestataire.nom,
-        points: prestataire.points - points,
-        cadeau: label,
-        pointsUtilises: points,
-      };
-    });
+    throw new BadRequestException(
+      "Le programme points prestataire est désactivé",
+    );
   }
 
   private async releaseReservation(tx: Tx, prestationId: string) {
@@ -369,10 +315,7 @@ export class PointsService {
       return;
     }
     if (user?.prestataire) {
-      await tx.prestataire.update({
-        where: { id: user.prestataire.id },
-        data: { points: { increment: delta } },
-      });
+      // Programme points prestataire désactivé : aucun crédit/débit.
       return;
     }
     throw new BadRequestException("Profil introuvable pour les points");

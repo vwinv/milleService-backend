@@ -3,10 +3,12 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from "@nestjs/common";
 import { EntreprisesService } from "./entreprises.service.js";
@@ -28,6 +30,19 @@ import { StatutEntrepriseDemande } from "../../generated/prisma/client.js";
 export class EntreprisesController {
   constructor(private readonly entreprisesService: EntreprisesService) {}
 
+  private extractSuiviToken(
+    headers: Record<string, string | string[] | undefined>,
+    bodyToken?: string,
+  ) {
+    if (bodyToken?.trim()) return bodyToken.trim();
+    const auth = headers.authorization || headers.Authorization;
+    const raw = Array.isArray(auth) ? auth[0] : auth;
+    if (raw?.startsWith("Bearer ")) return raw.slice(7).trim();
+    const custom = headers["x-suivi-token"] || headers["X-Suivi-Token"];
+    const customRaw = Array.isArray(custom) ? custom[0] : custom;
+    return String(customRaw || "").trim();
+  }
+
   /** Catalogue public des offres B2B (+ tableau de comparaison). */
   @Get("offres")
   async listOffres() {
@@ -35,7 +50,7 @@ export class EntreprisesController {
     return this.entreprisesService.listOffresPubliques();
   }
 
-  /** Demande de souscription depuis la landing. */
+  /** Demande de souscription depuis la landing (+ documents PDF). */
   @Post("souscriptions")
   createSouscription(@Body() dto: CreerSouscriptionEntrepriseDto) {
     return this.entreprisesService.creerSouscription(dto);
@@ -51,7 +66,63 @@ export class EntreprisesController {
     return this.entreprisesService.checkEmailDisponiblePourSouscription(email);
   }
 
-  /** Suivi public d'une demande (référence SOUS-YYYY-NNNN). */
+  /** Connexion espace de suivi (numéro de dossier + mot de passe). */
+  @Post("souscriptions/suivi/login")
+  loginSuivi(
+    @Body() body: { reference?: string; password?: string },
+  ) {
+    return this.entreprisesService.loginSuiviSouscription(
+      body?.reference ?? "",
+      body?.password ?? "",
+    );
+  }
+
+  /** Détail suivi authentifié. */
+  @Get("souscriptions/suivi/me")
+  getSuiviMe(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+  ) {
+    const token = this.extractSuiviToken(headers);
+    return this.entreprisesService.getSouscriptionSuivi(token);
+  }
+
+  /** Remplacement de documents (quand l’admin les demande). */
+  @Post("souscriptions/suivi/documents")
+  replaceSuiviDocs(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body()
+    body: {
+      token?: string;
+      bonDeCommande?: { url: string; fileName?: string };
+      ninea?: { url: string; fileName?: string };
+      rccm?: { url: string; fileName?: string };
+      pieceIdentite?: { url: string; fileName?: string };
+    },
+  ) {
+    const token = this.extractSuiviToken(headers, body?.token);
+    return this.entreprisesService.replaceDocumentsSuivi(token, body || {});
+  }
+
+  /** Signature électronique du contrat (image manuscrite ou upload). */
+  @Post("souscriptions/suivi/signer")
+  signerContrat(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body() body: { token?: string; signatureUrl?: string },
+    @Req() req: { ip?: string; headers?: Record<string, string | undefined> },
+  ) {
+    const token = this.extractSuiviToken(headers, body?.token);
+    const forwarded = req.headers?.["x-forwarded-for"];
+    const ip =
+      (typeof forwarded === "string" ? forwarded.split(",")[0] : undefined) ||
+      req.ip;
+    return this.entreprisesService.signerContratSuivi(
+      token,
+      { signatureUrl: body?.signatureUrl },
+      ip,
+    );
+  }
+
+  /** Indique qu’un suivi protégé est requis (référence seule). */
   @Get("souscriptions/:reference")
   getSouscription(@Param("reference") reference: string) {
     return this.entreprisesService.getSouscriptionByReference(reference);

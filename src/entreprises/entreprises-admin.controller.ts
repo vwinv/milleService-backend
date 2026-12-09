@@ -15,8 +15,10 @@ import { JwtAuthGuard } from "../auth/guards/jwt-auth.guard.js";
 import { RolesGuard } from "../auth/guards/roles.guard.js";
 import { Roles } from "../auth/decorators/roles.decorator.js";
 import {
+  StatutDocumentSouscription,
   StatutEntrepriseDemande,
   StatutSouscriptionEntreprise,
+  TypeDocumentSouscription,
 } from "../../generated/prisma/client.js";
 import { AdminAuditInterceptor } from "../admin/admin-audit.interceptor.js";
 
@@ -101,6 +103,7 @@ export class EntreprisesAdminController {
     body: {
       statut?: string;
       activer?: boolean;
+      motifAdmin?: string;
       email?: string;
       telephone?: string;
       representant?: string;
@@ -129,15 +132,23 @@ export class EntreprisesAdminController {
       const allowed: StatutSouscriptionEntreprise[] = [
         StatutSouscriptionEntreprise.RECUE,
         StatutSouscriptionEntreprise.EN_ETUDE,
+        StatutSouscriptionEntreprise.DOCS_DEMANDES,
+        StatutSouscriptionEntreprise.ACCEPTEE,
+        StatutSouscriptionEntreprise.CONTRAT_ENVOYE,
+        StatutSouscriptionEntreprise.CONTRAT_SIGNE,
         StatutSouscriptionEntreprise.ACTIVE,
         StatutSouscriptionEntreprise.REFUSEE,
       ];
       if (!allowed.includes(statut)) {
         throw new BadRequestException(
-          "Statut invalide. Étapes possibles : reçue, en étude, active, refusée.",
+          "Statut invalide pour le parcours dossier / contrat.",
         );
       }
-      return this.entreprisesService.updateSouscriptionStatut(id, statut);
+      return this.entreprisesService.updateSouscriptionStatut(
+        id,
+        statut,
+        body.motifAdmin,
+      );
     }
 
     if (hasContactPatch) {
@@ -145,6 +156,39 @@ export class EntreprisesAdminController {
     }
 
     throw new BadRequestException("Aucune modification fournie");
+  }
+
+  @Patch("souscriptions-entreprises/:id/documents/:type")
+  reviewDocument(
+    @Param("id") id: string,
+    @Param("type") type: string,
+    @Body() body: { statut?: string; motif?: string },
+  ) {
+    const docType = type as TypeDocumentSouscription;
+    if (!Object.values(TypeDocumentSouscription).includes(docType)) {
+      throw new BadRequestException("Type de document invalide");
+    }
+    const statut = body.statut as StatutDocumentSouscription | undefined;
+    if (
+      !statut ||
+      !Object.values(StatutDocumentSouscription).includes(statut)
+    ) {
+      throw new BadRequestException("Statut document invalide");
+    }
+    return this.entreprisesService.reviewDocumentAdmin(id, docType, {
+      statut,
+      motif: body.motif,
+    });
+  }
+
+  @Patch("souscriptions-entreprises/:id/contrat")
+  updateContratDraft(@Param("id") id: string) {
+    return this.entreprisesService.updateContratDraftAdmin(id);
+  }
+
+  @Post("souscriptions-entreprises/:id/contrat")
+  envoyerContrat(@Param("id") id: string) {
+    return this.entreprisesService.envoyerContratAdmin(id);
   }
 
   @Get("entreprises-comptes")

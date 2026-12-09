@@ -16,6 +16,11 @@ import { AdminController } from "./admin.controller.js";
 import { AdminAuditModule } from "./admin-audit.module.js";
 import { SuperviseursService } from "./superviseurs.service.js";
 import { PrestatairesInternesService } from "./prestataires-internes.service.js";
+import { LegalSettingsModule } from "./legal-settings.module.js";
+import { RhContratsService } from "./rh-contrats.service.js";
+import { ContratSalariePdfService } from "./contrat-salarie-pdf.service.js";
+import { RhContratsController } from "./rh-contrats.controller.js";
+import { RhSalairesService } from "./rh-salaires.service.js";
 
 @Module({
   imports: [
@@ -33,8 +38,15 @@ import { PrestatairesInternesService } from "./prestataires-internes.service.js"
     AdminAuditModule,
     MailModule,
     SmsModule,
+    LegalSettingsModule,
   ],
-  controllers: [AdminController],
-  providers: [SuperviseursService, PrestatairesInternesService],
+  controllers: [AdminController, RhContratsController],
+  providers: [
+    SuperviseursService,
+    PrestatairesInternesService,
+    RhContratsService,
+    ContratSalariePdfService,
+    RhSalairesService,
+  ],
 })
 export class AdminModule {}

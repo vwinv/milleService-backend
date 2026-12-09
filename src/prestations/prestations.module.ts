@@ -12,6 +12,7 @@ import { StripeWebhookController } from "../stripe/stripe.webhook.controller.js"
 import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { SmsModule } from "../sms/sms.module.js";
 import { PointsModule } from "../points/points.module.js";
+import { ControlesQualiteModule } from "../controles-qualite/controles-qualite.module.js";
 
 @Module({
   imports: [
@@ -23,6 +24,7 @@ import { PointsModule } from "../points/points.module.js";
     AbonnementsModule,
     SmsModule,
     PointsModule,
+    ControlesQualiteModule,
   ],
   controllers: [PrestationsController, StripeWebhookController],
   providers: [

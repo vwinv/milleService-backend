@@ -20,6 +20,7 @@ import { AppVersionModule } from "./app-version/app-version.module.js";
 import { FxRatesModule } from "./fx-rates/fx-rates.module.js";
 import { CommissionModule } from "./commission/commission.module.js";
 import { EntreprisesModule } from "./entreprises/entreprises.module.js";
+import { ControlesQualiteModule } from "./controles-qualite/controles-qualite.module.js";
 
 @Module({
   imports: [
@@ -42,6 +43,7 @@ import { EntreprisesModule } from "./entreprises/entreprises.module.js";
     FxRatesModule,
     CommissionModule,
     EntreprisesModule,
+    ControlesQualiteModule,
   ],
   controllers: [AppController],
   providers: [AppService],

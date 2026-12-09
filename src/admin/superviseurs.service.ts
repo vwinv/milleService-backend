@@ -10,6 +10,10 @@ import { Prisma, Role } from "../../generated/prisma/client.js";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { MailService } from "../mail/mail.service.js";
 import { PointsService } from "../points/points.service.js";
+import {
+  RhContratsService,
+  type RhContratPatchBody,
+} from "./rh-contrats.service.js";
 
 function normalizeZones(input: unknown): string[] {
   if (!Array.isArray(input)) return [];
@@ -27,6 +31,7 @@ export class SuperviseursService {
     private readonly prisma: PrismaService,
     private readonly mail: MailService,
     private readonly points: PointsService,
+    private readonly rhContrats: RhContratsService,
   ) {}
 
   private generateTempPassword(): string {
@@ -52,6 +57,24 @@ export class SuperviseursService {
       startedAt: Date;
       createdAt: Date;
       updatedAt: Date;
+      salaireMensuel?: Prisma.Decimal | null;
+      dateNaissance?: Date | null;
+      lieuNaissance?: string | null;
+      adresse?: string | null;
+      pieceIdentite?: string | null;
+      typeContrat?: string | null;
+      dateFinCdd?: Date | null;
+      periodeEssai?: string | null;
+      horaires?: string | null;
+      indemnites?: string | null;
+      avantages?: string | null;
+      modePaiement?: string | null;
+      contratUrl?: string | null;
+      contratSigneUrl?: string | null;
+      contratSignatureToken?: string | null;
+      contratEnvoyeAt?: Date | null;
+      contratSigneAt?: Date | null;
+      signatureUrl?: string | null;
     },
     counts: { affectees: number; enCours: number },
     extras?: { emailSent?: boolean; accountCreated?: boolean },
@@ -73,6 +96,29 @@ export class SuperviseursService {
       enCours: counts.enCours,
       accountCreated: extras?.accountCreated ?? Boolean(row.userId),
       emailSent: extras?.emailSent ?? false,
+      ...this.rhContrats.serializeContratFields({
+        salaireMensuel: row.salaireMensuel ?? null,
+        dateNaissance: row.dateNaissance ?? null,
+        lieuNaissance: row.lieuNaissance ?? null,
+        adresse: row.adresse ?? null,
+        pieceIdentite: row.pieceIdentite ?? null,
+        typeContrat: row.typeContrat ?? null,
+        dateFinCdd: row.dateFinCdd ?? null,
+        periodeEssai: row.periodeEssai ?? null,
+        horaires: row.horaires ?? null,
+        indemnites: row.indemnites ?? null,
+        avantages: row.avantages ?? null,
+        modePaiement: row.modePaiement ?? null,
+        contratUrl: row.contratUrl ?? null,
+        contratSigneUrl: row.contratSigneUrl ?? null,
+        contratSignatureToken: row.contratSignatureToken ?? null,
+        contratEnvoyeAt: row.contratEnvoyeAt ?? null,
+        contratSigneAt: row.contratSigneAt ?? null,
+        signatureUrl: row.signatureUrl ?? null,
+        displayName: row.displayName,
+        startedAt: row.startedAt,
+        telephone: row.telephone,
+      }),
     };
   }
 
@@ -320,7 +366,7 @@ export class SuperviseursService {
       zones?: string[];
       actif?: boolean;
       startedAt?: string | null;
-    },
+    } & RhContratPatchBody,
   ) {
     const current = await this.prisma.superviseur.findUnique({
       where: { id },
@@ -328,7 +374,9 @@ export class SuperviseursService {
     });
     if (!current) throw new NotFoundException("Superviseur introuvable");
 
-    const data: Prisma.SuperviseurUpdateInput = {};
+    const data: Prisma.SuperviseurUpdateInput = {
+      ...(this.rhContrats.buildContratPatch(body) as Prisma.SuperviseurUpdateInput),
+    };
     if (body.displayName !== undefined) {
       const displayName = String(body.displayName).trim();
       if (!displayName) {
