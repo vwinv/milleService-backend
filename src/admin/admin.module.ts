@@ -4,6 +4,8 @@ import { AuthModule } from "../auth/auth.module.js";
 import { NotificationsModule } from "../notifications/notifications.module.js";
 import { WalletsModule } from "../wallets/wallets.module.js";
 import { SamirPayModule } from "../samirpay/samirpay.module.js";
+import { PaydunyaModule } from "../paydunya/paydunya.module.js";
+import { TouchpayModule } from "../touchpay/touchpay.module.js";
 import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { PointsModule } from "../points/points.module.js";
 import { PrestatairesModule } from "../prestataires/prestataires.module.js";
@@ -29,6 +31,8 @@ import { RhSalairesService } from "./rh-salaires.service.js";
     NotificationsModule,
     WalletsModule,
     SamirPayModule,
+    TouchpayModule,
+    PaydunyaModule,
     AbonnementsModule,
     PointsModule,
     PrestatairesModule,

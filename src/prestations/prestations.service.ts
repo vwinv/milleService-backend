@@ -3,8 +3,10 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Logger,
   ServiceUnavailableException,
+  forwardRef,
 } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
 import {
@@ -29,6 +31,11 @@ import { YasSmsService } from "../sms/yas-sms.service.js";
 import { PointsService } from "../points/points.service.js";
 import { POINT_VALUE_FCFA } from "../points/points.constants.js";
 import { ControlesQualiteService } from "../controles-qualite/controles-qualite.service.js";
+import { TouchpayService } from "../touchpay/touchpay.service.js";
+import { PaydunyaService } from "../paydunya/paydunya.service.js";
+import { paydunyaIpnCallbackUrl } from "../paydunya/paydunya-callback.util.js";
+import type { PaydunyaSoftPayResponse } from "../paydunya/paydunya-softpay.types.js";
+import { resolvePaymentProvider } from "../config/payment-provider.js";
 
 @Injectable()
 export class PrestationsService {
@@ -41,11 +48,24 @@ export class PrestationsService {
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
     private readonly stripe: StripeService,
+    @Inject(forwardRef(() => AbonnementsService))
     private readonly abonnements: AbonnementsService,
     private readonly sms: YasSmsService,
     private readonly points: PointsService,
     private readonly controlesQualite: ControlesQualiteService,
+    @Inject(forwardRef(() => TouchpayService))
+    private readonly touchpay: TouchpayService,
+    private readonly paydunya: PaydunyaService,
   ) {}
+
+  /** Prestataire de paiement actif (PAYMENT_PROVIDER ou premier configuré). */
+  private activePaymentProvider() {
+    return resolvePaymentProvider({
+      paydunya: this.paydunya.isConfigured(),
+      touchpay: this.touchpay.isConfigured(),
+      samirpay: this.samirpay.isConfigured(),
+    });
+  }
 
   /**
    * Créer une prestation (particulier choisit le prestataire).
@@ -755,27 +775,34 @@ export class PrestationsService {
   }
 
   /**
-   * Initie un encaissement SamirPay (`initPayment`) pour une prestation terminée.
-   * La confirmation se fait en interrogeant le statut SamirPay (pas d’IPN documentée).
+   * Initie un encaissement prestation.
+   * Prestataire selon PAYMENT_PROVIDER (PayDunya, TouchPay ou SamirPay).
    */
   async initPaydunyaCheckout(
     particulierUserId: string,
     prestationId: string,
     requestedPoints = 0,
   ) {
-    if (!this.samirpay.isConfigured()) {
+    const provider = this.activePaymentProvider();
+    if (!provider) {
       throw new ServiceUnavailableException(
-        "Paiement SamirPay non configuré sur le serveur",
+        "Aucun prestataire de paiement configuré (PayDunya, TouchPay ou SamirPay).",
       );
     }
+    const useTouchpay = provider === "touchpay";
 
     const particulier = await this.prisma.particulier.findUnique({
       where: { userId: particulierUserId },
-      select: { id: true, prenom: true, nom: true },
+      select: { id: true, prenom: true, nom: true, telephone: true },
     });
     if (!particulier) {
       throw new BadRequestException("Profil particulier introuvable");
     }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: particulierUserId },
+      select: { email: true },
+    });
 
     const prestation = await this.prisma.prestation.findFirst({
       where: { id: prestationId, particulierId: particulier.id },
@@ -827,10 +854,78 @@ export class PrestationsService {
 
     try {
       const orderId = `pst_${prestation.id}_${String(Date.now())}`;
-      this.logger.log(
-        `Paiement prestation init SamirPay prestationId=${prestationId} particulierId=${particulier.id} amountFcfa=${String(reservation.amountDue)} points=${String(reservation.points)} service="${serviceLibelle.slice(0, 80)}"`,
-      );
 
+      if (provider === "paydunya") {
+        this.logger.log(
+          `Paiement prestation init PayDunya prestationId=${prestationId} amountFcfa=${String(reservation.amountDue)}`,
+        );
+        const inv = await this.paydunya.createCheckoutInvoice({
+          totalAmountFcfa: reservation.amountDue,
+          description: `Paiement prestation — ${serviceLibelle} (${prestation.id})`,
+          storeName:
+            process.env.PAYDUNYA_STORE_NAME?.trim() || "Mille Services",
+          callbackUrl: paydunyaIpnCallbackUrl(this.logger),
+          returnUrl: process.env.PAYDUNYA_RETURN_URL?.trim() || undefined,
+          cancelUrl: process.env.PAYDUNYA_CANCEL_URL?.trim() || undefined,
+          customData: {
+            kind: "prestation",
+            prestationId: prestation.id,
+            particulierId: particulier.id,
+            catalogGrossFcfa: amount,
+            pointsUtilises: reservation.points,
+          },
+        });
+        return {
+          paidWithPoints: false,
+          provider: "paydunya",
+          amountFcfa: reservation.amountDue,
+          catalogAmountFcfa: amount,
+          pointsUtilises: reservation.points,
+          invoiceToken: inv.invoiceToken,
+          checkoutUrl: inv.checkoutUrl,
+          description: serviceLibelle,
+        };
+      }
+
+      if (useTouchpay) {
+        this.logger.log(
+          `Paiement prestation init TouchPay prestationId=${prestationId} amountFcfa=${String(reservation.amountDue)}`,
+        );
+        const intent = await this.touchpay.saveIntent({
+          orderId,
+          kind: "prestation",
+          amountFcfa: reservation.amountDue,
+          meta: {
+            kind: "prestation",
+            prestationId: prestation.id,
+            particulierId: particulier.id,
+            particulierUserId,
+            catalogGrossFcfa: amount,
+            pointsUtilises: reservation.points,
+          },
+          customer: {
+            email: user?.email || undefined,
+            firstName: particulier.prenom,
+            lastName: particulier.nom,
+            phone: particulier.telephone || undefined,
+            city: "Dakar",
+          },
+        });
+        return {
+          paidWithPoints: false,
+          provider: "touchpay",
+          amountFcfa: reservation.amountDue,
+          catalogAmountFcfa: amount,
+          pointsUtilises: reservation.points,
+          invoiceToken: intent.orderId,
+          checkoutUrl: intent.checkoutUrl ?? "",
+          description: serviceLibelle,
+        };
+      }
+
+      this.logger.log(
+        `Paiement prestation init SamirPay prestationId=${prestationId} amountFcfa=${String(reservation.amountDue)}`,
+      );
       const inv = await this.samirpay.initPayment({
         amountFcfa: reservation.amountDue,
         orderId,
@@ -852,6 +947,7 @@ export class PrestationsService {
 
       return {
         paidWithPoints: false,
+        provider: "samirpay",
         amountFcfa: reservation.amountDue,
         catalogAmountFcfa: amount,
         pointsUtilises: reservation.points,
@@ -865,18 +961,42 @@ export class PrestationsService {
     }
   }
 
+  /** Appelé par le webhook TouchPay après payment_status=200. */
+  async settlePrestationFromTouchpay(
+    particulierUserId: string,
+    prestationId: string,
+    catalogGrossFcfa: number,
+    orderId: string,
+  ) {
+    const prestation = await this.prisma.prestation.findFirst({
+      where: { id: prestationId, particulier: { userId: particulierUserId } },
+      select: { id: true, statut: true },
+    });
+    if (!prestation) return;
+    if (prestation.statut === StatutPrestation.PAYEE) return;
+    await this.settlePrestationAsPaidInternal(
+      particulierUserId,
+      prestation.id,
+      catalogGrossFcfa,
+      "touchpay",
+    );
+    this.logger.log(
+      `Prestation ${prestationId} soldée via TouchPay order=${orderId}`,
+    );
+  }
+
   /**
-   * Le cashin SamirPay ne prend pas d’opérateur : on renvoie le lien créé à l’init.
-   * L’écran mobile ouvre cette URL (Wave, Orange Money ou Free se choisissent chez SamirPay).
+   * Pour TouchPay / SamirPay, aucun opérateur n’est demandé : on renvoie le lien créé à l’init (PayDunya : SoftPay direct).
+   * L’écran mobile ouvre cette URL (Wave, Orange Money ou Free se choisissent sur la page du prestataire).
    */
   async softPayPrestation(
     particulierUserId: string,
     prestationId: string,
     dto: SoftPayPrestationDto,
   ) {
-    if (!this.samirpay.isConfigured()) {
+    if (!this.activePaymentProvider()) {
       throw new ServiceUnavailableException(
-        "Paiement SamirPay non configuré sur le serveur",
+        "Aucun prestataire de paiement configuré sur le serveur",
       );
     }
 
@@ -914,41 +1034,111 @@ export class PrestationsService {
     const serviceLibelle =
       prestation.prestataireService?.service?.libelle ?? "Prestation";
     const invoiceToken = dto.invoiceToken.trim();
-    const intent = await this.samirpay.findIntent(invoiceToken);
+    const intent =
+      (await this.touchpay.findIntent(invoiceToken)) ||
+      (await this.samirpay.findIntent(invoiceToken));
     const meta =
       intent?.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
         ? (intent.meta as Record<string, unknown>)
         : null;
+    if (!intent && this.paydunya.isConfigured()) {
+      // Facture PayDunya (pas d'intent local) → SoftPay direct.
+      const dbUser = await this.prisma.user.findUnique({
+        where: { id: particulierUserId },
+        select: { email: true },
+      });
+      const email = (
+        dto.email?.trim() ||
+        dbUser?.email ||
+        "client@milleservices.sn"
+      ).slice(0, 200);
+      const phone = dto.telephone.replace(/\s+/g, "");
+      const fullName = `${dto.prenom} ${dto.nom}`.trim();
+
+      let soft: PaydunyaSoftPayResponse;
+      switch (dto.method) {
+        case "orange_money_sn":
+          soft = await this.paydunya.softPayOrangeMoneySenegal({
+            customer_name: fullName,
+            customer_email: email,
+            phone_number: phone,
+            invoice_token: invoiceToken,
+          });
+          break;
+        case "free_money_sn":
+          soft = await this.paydunya.softPayFreeMoneySenegal({
+            customer_name: fullName,
+            customer_email: email,
+            phone_number: phone,
+            payment_token: invoiceToken,
+          });
+          break;
+        case "wave_sn":
+          soft = await this.paydunya.softPayWaveSenegal({
+            wave_senegal_fullName: fullName,
+            wave_senegal_email: email,
+            wave_senegal_phone: phone,
+            wave_senegal_payment_token: invoiceToken,
+          });
+          break;
+        default:
+          throw new BadRequestException("Moyen de paiement inconnu");
+      }
+      if (!soft.success) {
+        this.logger.warn(
+          `Paiement prestation SoftPay KO prestationId=${prestationId} method=${dto.method} message=${soft.message ?? "n/a"}`,
+        );
+        throw new BadRequestException(
+          typeof soft.message === "string" && soft.message.trim()
+            ? soft.message
+            : "Paiement mobile refusé par PayDunya",
+        );
+      }
+      return {
+        amountFcfa: amount,
+        invoiceToken,
+        description: serviceLibelle,
+        provider: "paydunya",
+        softPay: {
+          url: soft.url,
+          other_url: soft.other_url,
+          return_url: soft.return_url,
+          message: soft.message,
+          fees: soft.fees,
+          currency: soft.currency,
+        },
+      };
+    }
     if (!intent || intent.kind !== "prestation" || meta?.prestationId !== prestation.id) {
       throw new BadRequestException(
-        "Paiement SamirPay introuvable. Relancez le paiement.",
+        "Paiement introuvable. Relancez le paiement.",
       );
     }
 
     const url = intent.checkoutUrl?.trim() || undefined;
-    const telMask =
-      dto.telephone.replace(/\s+/g, "").length >= 2
-        ? `***${dto.telephone.replace(/\s+/g, "").slice(-2)}`
-        : "[short]";
+    const provider = String(meta?.provider ?? "samirpay");
     this.logger.log(
-      `Paiement prestation SamirPay lien prestationId=${prestationId} method=${dto.method} url=${url ? "yes" : "no"} tel=${telMask}`,
+      `Paiement prestation softpay provider=${provider} prestationId=${prestationId} method=${dto.method} url=${url ? "yes" : "no"}`,
     );
 
     return {
       amountFcfa: amount,
       invoiceToken,
       description: serviceLibelle,
+      provider,
       softPay: {
         url,
         message: url
-          ? "Ouvrez la page SamirPay pour valider le paiement."
+          ? provider === "touchpay"
+            ? "Ouvrez la page TouchPay pour choisir Wave / Orange Money / Free Money / carte."
+            : "Ouvrez la page de paiement pour valider."
           : "Paiement initié. Validez-le dans votre application mobile money.",
       },
     };
   }
 
   /**
-   * Interroge SamirPay et enregistre le paiement si le statut est payé.
+   * Interroge le prestataire de paiement et enregistre le paiement si le statut est payé.
    */
   async syncPaydunyaPrestationPayment(
     particulierUserId: string,
@@ -966,13 +1156,35 @@ export class PrestationsService {
       return { paid: true };
     }
 
-    const intent = await this.samirpay.findIntent(invoiceToken);
+    const intent =
+      (await this.touchpay.findIntent(invoiceToken)) ||
+      (await this.samirpay.findIntent(invoiceToken));
     const meta =
       intent?.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
         ? (intent.meta as Record<string, unknown>)
         : null;
+    if (!intent && this.paydunya.isConfigured()) {
+      return this.syncPaydunyaInvoice(prestation.id, invoiceToken);
+    }
     if (!intent || intent.kind !== "prestation" || meta?.prestationId !== prestation.id) {
       return { paid: false, error: "payment_not_found" };
+    }
+
+    const provider = String(meta?.provider ?? "samirpay");
+    if (provider === "touchpay") {
+      if (meta?.status !== "paid") {
+        return { paid: false, error: "status_pending" };
+      }
+      const catalogGross = Number(meta?.catalogGrossFcfa ?? intent.amountFcfa);
+      await this.settlePrestationAsPaidInternal(
+        particulierUserId,
+        prestation.id,
+        Number.isFinite(catalogGross) && catalogGross > 0
+          ? catalogGross
+          : intent.amountFcfa,
+        "touchpay",
+      );
+      return { paid: true };
     }
 
     const status = await this.samirpay.getPaymentStatus(
@@ -983,9 +1195,6 @@ export class PrestationsService {
     }
     const paidAmount = status.amountFcfa ?? intent.amountFcfa;
     if (Math.abs(paidAmount - intent.amountFcfa) > 1) {
-      this.logger.warn(
-        `SamirPay prestation écart montant payé=${String(paidAmount)} attendu=${String(intent.amountFcfa)} prestation=${prestation.id}`,
-      );
       return { paid: false, error: "amount_mismatch" };
     }
 
@@ -999,6 +1208,207 @@ export class PrestationsService {
       "samirpay",
     );
     return { paid: true };
+  }
+
+  /**
+   * Repli PayDunya : interroge la facture (confirm) et règle la prestation si `completed`.
+   * Utile quand l'IPN n'atteint pas le serveur.
+   */
+  private async syncPaydunyaInvoice(
+    prestationId: string,
+    invoiceToken: string,
+  ): Promise<{ paid: boolean; error?: string }> {
+    const confirmed = await this.paydunya.confirmCheckoutInvoice(invoiceToken);
+    if (!confirmed) return { paid: false, error: "confirm_failed" };
+    if (!this.paydunya.verifyIpnHash(confirmed.hash)) {
+      this.logger.warn("Confirm PayDunya prestation: hash refusé");
+      return { paid: false, error: "invalid_hash" };
+    }
+    if (confirmed.status !== "completed") {
+      return { paid: false, error: `status_${confirmed.status}` };
+    }
+    const result = await this.handlePaydunyaIpn({
+      data: {
+        hash: confirmed.hash,
+        status: confirmed.status,
+        invoice: {
+          total_amount: confirmed.totalAmount,
+          token: confirmed.invoiceToken,
+        },
+        custom_data: {
+          ...confirmed.customData,
+          kind: "prestation",
+          prestationId,
+        },
+      },
+    });
+    if (result.ok && !("ignored" in result && result.ignored)) {
+      return { paid: true };
+    }
+    return {
+      paid: false,
+      error: "error" in result ? String(result.error) : "not_settled",
+    };
+  }
+
+  /**
+   * IPN PayDunya : hash SHA-512 (Master Key) + montant attendu + idempotence.
+   */
+  async handlePaydunyaIpn(body: Record<string, unknown>) {
+    const parsed = this.normalizePaydunyaIpnPayload(body);
+    if (!parsed) {
+      this.logger.warn("IPN PayDunya: payload non reconnu");
+      return { ok: false as const, error: "invalid_payload" };
+    }
+    if (!this.paydunya.verifyIpnHash(parsed.hash)) {
+      this.logger.warn("IPN PayDunya: hash refusé");
+      throw new ForbiddenException("Notification PayDunya non authentifiée");
+    }
+    if (parsed.status.toLowerCase() !== "completed") {
+      return {
+        ok: true as const,
+        ignored: true as const,
+        status: parsed.status,
+      };
+    }
+
+    if (parsed.kind === "abonnement") {
+      const r = await this.abonnements.finalizeFromPaydunyaIpn({
+        offreId: parsed.offreId,
+        prestataireId: parsed.prestataireId,
+        userId: parsed.userId,
+        paidAmount: parsed.totalAmount,
+        invoiceToken: parsed.invoiceToken,
+        provider: "paydunya",
+      });
+      if (!r.ok) {
+        this.logger.warn(`IPN PayDunya abonnement: ${r.error}`);
+        return { ok: false as const, error: r.error };
+      }
+      return { ok: true as const, scope: "abonnement" as const };
+    }
+
+    const prestation = await this.prisma.prestation.findUnique({
+      where: { id: parsed.prestationId },
+      include: {
+        prestataireService: { include: { service: true } },
+        lignes: { orderBy: { createdAt: "asc" } },
+        particulier: { select: { userId: true } },
+      },
+    });
+    if (!prestation) {
+      return { ok: false as const, error: "prestation_not_found" };
+    }
+    if (prestation.statut === StatutPrestation.PAYEE) {
+      return { ok: true as const, alreadyPaid: true as const };
+    }
+    if (prestation.statut !== StatutPrestation.TERMINEE) {
+      return { ok: false as const, error: "invalid_prestation_status" };
+    }
+    const expected = this.resolveGrossPaymentAmountFcfa(prestation);
+    if (expected == null || expected <= 0) {
+      return { ok: false as const, error: "amount_unavailable" };
+    }
+    const paid = Math.round(parsed.totalAmount);
+    if (Math.abs(paid - expected) > 1) {
+      this.logger.warn(
+        `IPN PayDunya: écart montant payé=${paid} attendu=${expected} prestation=${prestation.id}`,
+      );
+      return { ok: false as const, error: "amount_mismatch" };
+    }
+    const particulierUserId = prestation.particulier?.userId;
+    if (!particulierUserId) {
+      return { ok: false as const, error: "particulier_missing" };
+    }
+    await this.settlePrestationAsPaidInternal(
+      particulierUserId,
+      prestation.id,
+      paid,
+      "paydunya",
+    );
+    this.logger.log(
+      `IPN PayDunya prestation réglée prestationId=${prestation.id} montantFcfa=${String(paid)}`,
+    );
+    return { ok: true as const };
+  }
+
+  private normalizePaydunyaIpnPayload(
+    body: Record<string, unknown>,
+  ):
+    | {
+        kind: "prestation";
+        hash: string;
+        status: string;
+        totalAmount: number;
+        prestationId: string;
+        invoiceToken: string;
+      }
+    | {
+        kind: "abonnement";
+        hash: string;
+        status: string;
+        totalAmount: number;
+        offreId: string;
+        prestataireId: string;
+        userId: string;
+        invoiceToken: string;
+      }
+    | null {
+    const dataVal = body?.data ?? body;
+    if (!dataVal || typeof dataVal !== "object" || Array.isArray(dataVal)) {
+      return null;
+    }
+    const data = dataVal as Record<string, unknown>;
+    const hash = data.hash?.toString()?.trim();
+    const status = data.status?.toString()?.trim() ?? "";
+    const inv = data.invoice;
+    let totalAmount = NaN;
+    let invoiceToken = "";
+    if (inv && typeof inv === "object" && !Array.isArray(inv)) {
+      const invObj = inv as Record<string, unknown>;
+      totalAmount = Number(invObj.total_amount);
+      invoiceToken = invObj.token?.toString()?.trim() ?? "";
+    }
+    const custom = data.custom_data;
+    if (!custom || typeof custom !== "object" || Array.isArray(custom)) {
+      return null;
+    }
+    const c = custom as Record<string, unknown>;
+    const kindRaw = c.kind?.toString()?.trim().toLowerCase();
+    const prestationId =
+      c.prestationId?.toString()?.trim() ||
+      c.prestation_id?.toString()?.trim() ||
+      "";
+    const offreId = c.offreId?.toString()?.trim() || "";
+    const prestataireId = c.prestataireId?.toString()?.trim() || "";
+    const userId = c.userId?.toString()?.trim() || "";
+
+    if (!hash || !Number.isFinite(totalAmount) || !invoiceToken) return null;
+
+    if (prestationId && kindRaw !== "abonnement") {
+      return {
+        kind: "prestation",
+        hash,
+        status,
+        totalAmount,
+        prestationId,
+        invoiceToken,
+      };
+    }
+    if (kindRaw === "abonnement" || (offreId && prestataireId && userId)) {
+      if (!offreId || !prestataireId || !userId) return null;
+      return {
+        kind: "abonnement",
+        hash,
+        status,
+        totalAmount,
+        offreId,
+        prestataireId,
+        userId,
+        invoiceToken,
+      };
+    }
+    return null;
   }
 
   async releasePointReservation(particulierUserId: string, prestationId: string) {

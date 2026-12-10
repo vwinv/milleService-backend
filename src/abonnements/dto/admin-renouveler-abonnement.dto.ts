@@ -7,8 +7,8 @@ export class AdminRenouvelerAbonnementDto {
   @MinLength(1)
   offreId!: string;
 
-  @IsIn(["cash", "wave_sn", "orange_money_sn"])
-  method!: "cash" | "wave_sn" | "orange_money_sn";
+  @IsIn(["cash", "wave_sn", "orange_money_sn", "touchpay"])
+  method!: "cash" | "wave_sn" | "orange_money_sn" | "touchpay";
 
   @IsOptional()
   @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))

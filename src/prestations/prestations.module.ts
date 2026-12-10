@@ -1,4 +1,4 @@
-import { Module } from "@nestjs/common";
+import { Module, forwardRef } from "@nestjs/common";
 import { PrestationsController } from "./prestations.controller.js";
 import { PrestationsService } from "./prestations.service.js";
 import { PrestationsExpirationService } from "./prestations-expiration.service.js";
@@ -13,6 +13,9 @@ import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { SmsModule } from "../sms/sms.module.js";
 import { PointsModule } from "../points/points.module.js";
 import { ControlesQualiteModule } from "../controles-qualite/controles-qualite.module.js";
+import { TouchpayModule } from "../touchpay/touchpay.module.js";
+import { PaydunyaModule } from "../paydunya/paydunya.module.js";
+import { PrestationsPaydunyaWebhookController } from "./prestations-paydunya-webhook.controller.js";
 
 @Module({
   imports: [
@@ -21,12 +24,18 @@ import { ControlesQualiteModule } from "../controles-qualite/controles-qualite.m
     WalletsModule,
     SamirPayModule,
     StripeModule,
-    AbonnementsModule,
+    forwardRef(() => AbonnementsModule),
     SmsModule,
     PointsModule,
     ControlesQualiteModule,
+    forwardRef(() => TouchpayModule),
+    PaydunyaModule,
   ],
-  controllers: [PrestationsController, StripeWebhookController],
+  controllers: [
+    PrestationsController,
+    StripeWebhookController,
+    PrestationsPaydunyaWebhookController,
+  ],
   providers: [
     PrestationsService,
     PrestationsExpirationService,

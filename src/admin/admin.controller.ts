@@ -33,6 +33,9 @@ import { YasSmsService } from "../sms/yas-sms.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { metaWithdrawalAmount } from "../wallets/withdrawal-meta.util.js";
 import { SamirPayService } from "../samirpay/samirpay.service.js";
+import { TouchpayService } from "../touchpay/touchpay.service.js";
+import { PaydunyaService } from "../paydunya/paydunya.service.js";
+import { withdrawModeFromWithdrawalMethod } from "../paydunya/paydunya-disburse.util.js";
 import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { AuthService } from "../auth/auth.service.js";
 import { PointsService } from "../points/points.service.js";
@@ -177,6 +180,8 @@ export class AdminController {
     private readonly commission: CommissionService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
+    private readonly touchpay: TouchpayService,
+    private readonly paydunya: PaydunyaService,
     private readonly abonnements: AbonnementsService,
     private readonly auth: AuthService,
     private readonly points: PointsService,
@@ -1636,6 +1641,84 @@ export class AdminController {
     };
   }
 
+  /** Prestataire utilisé pour les versements (PAYMENT_PROVIDER ou premier configuré). */
+  private payoutProvider(): "paydunya" | "touchpay" | "samirpay" {
+    const forced = process.env.PAYMENT_PROVIDER?.trim().toLowerCase();
+    const touchOk = !!(
+      process.env.TOUCHPAY_API_LOGIN?.trim() &&
+      process.env.TOUCHPAY_PARTNER_ID?.trim()
+    );
+    const pdOk = this.paydunya.isConfigured();
+    if (forced === "paydunya" && pdOk) return "paydunya";
+    if (forced === "touchpay" && touchOk) return "touchpay";
+    if (forced === "samirpay") return "samirpay";
+    if (touchOk) return "touchpay";
+    if (pdOk) return "paydunya";
+    return "samirpay";
+  }
+
+  /** Envoie un versement mobile money via le prestataire actif. */
+  private async pushPayout(p: {
+    phone: string;
+    method: WithdrawalMethod;
+    amount: number;
+    reference: string;
+  }): Promise<{
+    outcome: "success" | "pending" | "failed";
+    transactionId?: string;
+    disburseToken?: string;
+    responseText?: string;
+    provider: "paydunya" | "touchpay" | "samirpay";
+  }> {
+    const provider = this.payoutProvider();
+    if (provider === "paydunya") {
+      const wm = withdrawModeFromWithdrawalMethod(p.method);
+      if (!wm) {
+        throw new BadRequestException(
+          "PayDunya ne prend pas en charge ce moyen (ex. carte bancaire).",
+        );
+      }
+      const r = await this.paydunya.disbursePush({
+        account_alias: p.phone,
+        amountFcfa: p.amount,
+        withdraw_mode: wm,
+        disburse_id: p.reference,
+      });
+      return {
+        outcome: r.outcome,
+        transactionId: r.transactionId,
+        disburseToken: r.disburseToken,
+        responseText: r.responseText,
+        provider,
+      };
+    }
+    if (provider === "touchpay") {
+      const r = await this.touchpay.cashIn({
+        partnerTransactionId: p.reference,
+        recipientPhone: p.phone,
+        amountFcfa: p.amount,
+      });
+      return {
+        outcome: r.outcome,
+        transactionId: r.transactionId,
+        disburseToken: p.reference,
+        responseText: r.message,
+        provider,
+      };
+    }
+    const operator = samirOperatorFromWithdrawalMethod(p.method);
+    if (!operator) {
+      throw new BadRequestException("Moyen de versement non pris en charge");
+    }
+    const r = await this.samirpay.cashOut({
+      phoneNumber: p.phone,
+      operatorName: operator,
+      amountFcfa: p.amount,
+      reference: p.reference,
+    });
+    return { ...r, provider };
+  }
+
   /**
    * Retrait depuis le wallet général Mille Services (après virement manuel).
    * Enregistre une écriture `RETRAIT_PLATEFORME` et diminue le solde.
@@ -1648,10 +1731,10 @@ export class AdminController {
       amount?: number;
       payoutMethod?: WithdrawalMethod;
       note?: string;
-      /** Si true : envoi immédiat via SamirPay (sinon enregistrement manuel après virement). */
+      /** Si true : envoi immédiat via le prestataire de paiement actif (sinon enregistrement manuel après virement). */
       payWithPaydunya?: boolean;
       payWithSamirPay?: boolean;
-      /** Téléphone bénéficiaire (9 chiffres SN sans +221) — requis si envoi SamirPay. */
+      /** Téléphone bénéficiaire (9 chiffres SN sans +221) — requis si envoi automatique. */
       accountAlias?: string;
     },
   ) {
@@ -1666,19 +1749,19 @@ export class AdminController {
         !Object.values(WithdrawalMethod).includes(body.payoutMethod)
       ) {
         throw new BadRequestException(
-          "Moyen de paiement requis pour un envoi SamirPay",
+          "Moyen de paiement requis pour un envoi automatique",
         );
       }
       const operator = samirOperatorFromWithdrawalMethod(body.payoutMethod);
       if (!operator) {
         throw new BadRequestException(
-          "SamirPay ne prend pas en charge ce moyen (ex. carte bancaire). Choisissez Orange Money, Wave ou Free Money, ou désactivez l’envoi SamirPay.",
+          "Ce moyen n’est pas pris en charge pour un envoi automatique (ex. carte bancaire). Choisissez Orange Money, Wave ou Free Money, ou désactivez l’envoi automatique.",
         );
       }
       const rawPhone = String(body.accountAlias ?? "").trim();
       if (!rawPhone) {
         throw new BadRequestException(
-          "Numéro de téléphone du bénéficiaire requis pour l’envoi SamirPay",
+          "Numéro de téléphone du bénéficiaire requis pour l’envoi automatique",
         );
       }
       const phone = normalizeSenegalMsisdn(rawPhone);
@@ -1688,27 +1771,27 @@ export class AdminController {
         );
       }
       const reference = `gw-${admin.userId}-${String(Date.now())}`;
-      let push: Awaited<ReturnType<SamirPayService["cashOut"]>>;
+      let push: Awaited<ReturnType<AdminController["pushPayout"]>>;
       try {
-        push = await this.samirpay.cashOut({
-          phoneNumber: phone,
-          operatorName: operator,
-          amountFcfa: amount,
+        push = await this.pushPayout({
+          phone,
+          method: body.payoutMethod,
+          amount,
           reference,
         });
       } catch (e) {
         if (e instanceof ServiceUnavailableException) throw e;
-        const msg = e instanceof Error ? e.message : "Erreur SamirPay";
+        const msg = e instanceof Error ? e.message : "Erreur lors du versement";
         throw new BadRequestException(msg);
       }
       if (push.outcome === "pending") {
         throw new BadRequestException(
-          "Transaction SamirPay en attente de confirmation opérateur. Le solde n’a pas été débité — réessayez plus tard ou utilisez l’enregistrement manuel.",
+          "Transaction en attente de confirmation opérateur. Le solde n’a pas été débité — réessayez plus tard ou utilisez l’enregistrement manuel.",
         );
       }
       if (push.outcome === "failed") {
         throw new BadRequestException(
-          push.responseText ?? "Versement SamirPay refusé",
+          push.responseText ?? "Versement refusé",
         );
       }
       await this.wallets.debitGeneralWallet({
@@ -1717,12 +1800,23 @@ export class AdminController {
         meta: {
           payoutMethod: body.payoutMethod,
           note: body.note?.trim() || undefined,
-          samirpayDisburse: true,
+          payoutProvider: push.provider,
+          samirpayDisburse: push.provider === "samirpay" ? true : undefined,
           samirpayTransactionId: push.transactionId,
           samirpayReference: push.disburseToken,
+          paydunyaDisburse: push.provider === "paydunya" ? true : undefined,
+          paydunyaTransactionId:
+            push.provider === "paydunya" ? push.transactionId : undefined,
+          paydunyaDisburseToken:
+            push.provider === "paydunya" ? push.disburseToken : undefined,
         },
       });
-      return { ok: true as const, samirpay: true as const };
+      return {
+        ok: true as const,
+        provider: push.provider,
+        samirpay: push.provider === "samirpay" ? (true as const) : undefined,
+        paydunya: push.provider === "paydunya" ? (true as const) : undefined,
+      };
     }
 
     await this.wallets.debitGeneralWallet({
@@ -1779,7 +1873,7 @@ export class AdminController {
       decision?: string;
       /** Moyen utilisé par l’admin pour effectuer le versement (modal Paiement). */
       payoutMethod?: WithdrawalMethod;
-      /** Si true : envoi SamirPay puis débit wallet (ou attente si pending). */
+      /** Si true : envoi automatique puis débit wallet (ou attente si pending). */
       payWithPaydunya?: boolean;
       payWithSamirPay?: boolean;
       /** Surcharge du numéro (sinon téléphone du profil prestataire). */
@@ -1832,7 +1926,7 @@ export class AdminController {
       const operator = samirOperatorFromWithdrawalMethod(effectiveMethod);
       if (!operator) {
         throw new BadRequestException(
-          "SamirPay ne prend pas en charge ce moyen (ex. carte bancaire). Choisissez Orange Money, Wave ou Free Money, ou validez sans envoi SamirPay.",
+          "Ce moyen n’est pas pris en charge pour un envoi automatique (ex. carte bancaire). Choisissez Orange Money, Wave ou Free Money, ou validez sans envoi automatique.",
         );
       }
       const amount = metaWithdrawalAmount(row.meta);
@@ -1861,7 +1955,7 @@ export class AdminController {
       ).trim();
       if (!rawPhone) {
         throw new BadRequestException(
-          "Numéro de téléphone du prestataire manquant : complétez le profil ou saisissez le numéro pour SamirPay.",
+          "Numéro de téléphone du prestataire manquant : complétez le profil ou saisissez le numéro pour l’envoi automatique.",
         );
       }
       const phone = normalizeSenegalMsisdn(rawPhone);
@@ -1870,24 +1964,32 @@ export class AdminController {
           "Numéro mobile invalide (attendu : mobile Sénégal)",
         );
       }
-      let push: Awaited<ReturnType<SamirPayService["cashOut"]>>;
+      const reference = `wr-${row.id}`;
+      let push: Awaited<ReturnType<AdminController["pushPayout"]>>;
       try {
-        push = await this.samirpay.cashOut({
-          phoneNumber: phone,
-          operatorName: operator,
-          amountFcfa: amount,
-          reference: `wr-${row.id}`,
+        push = await this.pushPayout({
+          phone,
+          method: effectiveMethod,
+          amount,
+          reference,
         });
       } catch (e) {
         if (e instanceof ServiceUnavailableException) throw e;
-        const msg = e instanceof Error ? e.message : "Erreur SamirPay";
+        const msg = e instanceof Error ? e.message : "Erreur versement";
         throw new BadRequestException(msg);
       }
       if (push.outcome === "pending") {
         metaBase.adminPayoutMethod = effectiveMethod;
+        metaBase.payoutProvider = push.provider;
         metaBase.samirpayReference = push.disburseToken;
         metaBase.samirpayPendingAt = new Date().toISOString();
-        metaBase.samirpayDisburseId = `wr-${row.id}`;
+        metaBase.samirpayDisburseId = reference;
+        if (push.provider === "paydunya") {
+          // Clés lues par le webhook /webhooks/paydunya/disburse
+          metaBase.paydunyaDisburseToken = push.disburseToken;
+          metaBase.paydunyaPendingAt = metaBase.samirpayPendingAt;
+          metaBase.paydunyaDisburseId = reference;
+        }
         await this.prisma.withdrawalRequest.update({
           where: { id: row.id },
           data: {
@@ -1899,20 +2001,27 @@ export class AdminController {
           status: WithdrawalStatus.EN_ATTENTE,
           paydunyaStatus: "pending" as const,
           samirpayStatus: "pending" as const,
+          provider: push.provider,
           message:
-            "Transaction en cours chez l’opérateur. Le wallet n’est pas débité tant que SamirPay n’a pas confirmé le succès. Réessayez la validation plus tard.",
+            "Transaction en cours chez l’opérateur. Le wallet n’est pas débité tant que le succès n’est pas confirmé. Réessayez la validation plus tard.",
         };
       }
       if (push.outcome === "failed") {
         throw new BadRequestException(
-          push.responseText ?? "Versement SamirPay refusé",
+          push.responseText ?? "Versement refusé",
         );
       }
       metaBase.adminPayoutMethod = effectiveMethod;
       metaBase.adminProcessedAt = new Date().toISOString();
+      metaBase.payoutProvider = push.provider;
       metaBase.samirpayDisburse = true;
       metaBase.samirpayTransactionId = push.transactionId;
       metaBase.samirpayReference = push.disburseToken;
+      if (push.provider === "paydunya") {
+        metaBase.paydunyaDisburse = true;
+        metaBase.paydunyaTransactionId = push.transactionId;
+        metaBase.paydunyaDisburseToken = push.disburseToken;
+      }
       const metaPayloadPay = metaBase as Prisma.InputJsonValue;
       await this.prisma.$transaction(async (tx) => {
         await this.wallets.debitPrestataireAndGeneral({
@@ -1922,6 +2031,7 @@ export class AdminController {
           meta: {
             withdrawalRequestId: row.id,
             payoutMethod: effectiveMethod,
+            payoutProvider: push.provider,
             samirpayDisburse: true,
             samirpayTransactionId: push.transactionId,
           },
@@ -1939,6 +2049,7 @@ export class AdminController {
         status: WithdrawalStatus.TRAITE,
         paydunyaStatus: "success" as const,
         samirpayStatus: "success" as const,
+        provider: push.provider,
       };
     }
 

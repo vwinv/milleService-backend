@@ -4,6 +4,8 @@ import {
   Logger,
   ServiceUnavailableException,
   ForbiddenException,
+  Inject,
+  forwardRef,
 } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service.js";
 import {
@@ -16,6 +18,11 @@ import { SamirPayService } from "../samirpay/samirpay.service.js";
 import type { SoftPayAbonnementDto } from "./dto/softpay-abonnement.dto.js";
 import { collapseDuplicateNameTokens } from "../common/display-name.util.js";
 import { arePrestataireOffresEnabled } from "../config/require-jwt-secret.js";
+import { TouchpayService } from "../touchpay/touchpay.service.js";
+import { PaydunyaService } from "../paydunya/paydunya.service.js";
+import { paydunyaIpnCallbackUrl } from "../paydunya/paydunya-callback.util.js";
+import type { PaydunyaSoftPayResponse } from "../paydunya/paydunya-softpay.types.js";
+import { resolvePaymentProvider } from "../config/payment-provider.js";
 
 @Injectable()
 export class AbonnementsService {
@@ -25,7 +32,19 @@ export class AbonnementsService {
     private readonly prisma: PrismaService,
     private readonly wallets: WalletsService,
     private readonly samirpay: SamirPayService,
+    @Inject(forwardRef(() => TouchpayService))
+    private readonly touchpay: TouchpayService,
+    private readonly paydunya: PaydunyaService,
   ) {}
+
+  /** Prestataire de paiement actif (PAYMENT_PROVIDER ou premier configuré). */
+  private activePaymentProvider() {
+    return resolvePaymentProvider({
+      paydunya: this.paydunya.isConfigured(),
+      touchpay: this.touchpay.isConfigured(),
+      samirpay: this.samirpay.isConfigured(),
+    });
+  }
 
   /**
    * Liste des offres d'abonnement actives (pour la souscription prestataire).
@@ -107,7 +126,7 @@ export class AbonnementsService {
   }
 
   /**
-   * Vrai si SamirPay a confirmé le paiement pour ce token (transaction ABONNEMENT liée au prestataire).
+   * Vrai si le prestataire de paiement a confirmé le paiement pour ce token (transaction ABONNEMENT liée au prestataire).
    */
   async isPaydunyaInvoicePaidForPrestataire(
     userId: string,
@@ -151,7 +170,7 @@ export class AbonnementsService {
   }
 
   /**
-   * Interroge SamirPay puis active l’abonnement si le paiement est confirmé.
+   * Interroge le prestataire de paiement puis active l’abonnement si le paiement est confirmé.
    */
   async syncPaydunyaAbonnementFromConfirm(
     userId: string,
@@ -161,11 +180,16 @@ export class AbonnementsService {
     if (!token) {
       return { paid: false, error: "missing_token" };
     }
-    const intent = await this.samirpay.findIntent(token);
+    const intent =
+      (await this.touchpay.findIntent(token)) ||
+      (await this.samirpay.findIntent(token));
     const meta =
       intent?.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
         ? (intent.meta as Record<string, unknown>)
         : null;
+    if (!intent && this.paydunya.isConfigured()) {
+      return this.syncPaydunyaInvoiceAbonnement(userId, token);
+    }
     if (!intent || intent.kind !== "abonnement" || !meta) {
       return { paid: false, error: "payment_not_found" };
     }
@@ -175,6 +199,26 @@ export class AbonnementsService {
     if (!offreId || !prestataireId || customUserId !== userId) {
       return { paid: false, error: "invalid_intent" };
     }
+
+    if (String(meta.provider ?? "") === "touchpay") {
+      if (meta.status !== "paid") {
+        return { paid: false, error: "status_pending" };
+      }
+      const r = await this.finalizeFromPaydunyaIpn({
+        offreId,
+        prestataireId,
+        userId: customUserId,
+        paidAmount: intent.amountFcfa,
+        invoiceToken: intent.orderId,
+        provider: "touchpay",
+      });
+      if (!r.ok) {
+        return { paid: false, error: "error" in r ? String(r.error) : "finalize_failed" };
+      }
+      const abonnement = await this.getAbonnementCourant(userId);
+      return { paid: true, abonnement: abonnement ?? undefined };
+    }
+
     const status = await this.samirpay.getPaymentStatus(
       intent.transactionId || intent.orderId,
     );
@@ -191,6 +235,41 @@ export class AbonnementsService {
       userId: customUserId,
       paidAmount,
       invoiceToken: intent.orderId,
+    });
+    if (!r.ok) {
+      return { paid: false, error: "error" in r ? String(r.error) : "finalize_failed" };
+    }
+    const abonnement = await this.getAbonnementCourant(userId);
+    return { paid: true, abonnement: abonnement ?? undefined };
+  }
+
+  /** Repli PayDunya : confirm de la facture puis activation de l'abonnement. */
+  private async syncPaydunyaInvoiceAbonnement(
+    userId: string,
+    token: string,
+  ): Promise<{ paid: boolean; abonnement?: Awaited<ReturnType<typeof this.getAbonnementCourant>>; error?: string }> {
+    const confirmed = await this.paydunya.confirmCheckoutInvoice(token);
+    if (!confirmed) return { paid: false, error: "confirm_failed" };
+    if (!this.paydunya.verifyIpnHash(confirmed.hash)) {
+      return { paid: false, error: "invalid_hash" };
+    }
+    if (confirmed.status !== "completed") {
+      return { paid: false, error: `status_${confirmed.status}` };
+    }
+    const cd = confirmed.customData ?? {};
+    const offreId = String(cd["offreId"] ?? "").trim();
+    const prestataireId = String(cd["prestataireId"] ?? "").trim();
+    const customUserId = String(cd["userId"] ?? "").trim();
+    if (!offreId || !prestataireId || customUserId !== userId) {
+      return { paid: false, error: "invalid_custom_data" };
+    }
+    const r = await this.finalizeFromPaydunyaIpn({
+      offreId,
+      prestataireId,
+      userId: customUserId,
+      paidAmount: confirmed.totalAmount,
+      invoiceToken: confirmed.invoiceToken,
+      provider: "paydunya",
     });
     if (!r.ok) {
       return { paid: false, error: "error" in r ? String(r.error) : "finalize_failed" };
@@ -267,7 +346,7 @@ export class AbonnementsService {
     const prixFcfa = Number(offre.prix);
     if (!Number.isFinite(prixFcfa) || prixFcfa > 0) {
       throw new BadRequestException(
-        "Cette offre nécessite un paiement. Utilisez le parcours SamirPay.",
+        "Cette offre nécessite un paiement. Utilisez le parcours de paiement en ligne.",
       );
     }
     // prixFcfa === 0 : offre gratuite (essai inscription, etc.)
@@ -304,22 +383,27 @@ export class AbonnementsService {
   }
 
   /**
-   * Crée un encaissement SamirPay pour payer un abonnement.
-   * L’abonnement n’est activé qu’après confirmation du statut SamirPay.
+   * Crée un encaissement abonnement (PayDunya, TouchPay ou SamirPay selon PAYMENT_PROVIDER).
    */
   async initPaydunyaCheckout(userId: string, offreId: string) {
-    if (!this.samirpay.isConfigured()) {
+    const provider = this.activePaymentProvider();
+    if (!provider) {
       throw new ServiceUnavailableException(
-        "Paiement SamirPay non configuré sur le serveur",
+        "Aucun prestataire de paiement configuré (PayDunya, TouchPay ou SamirPay).",
       );
     }
+    const useTouchpay = provider === "touchpay";
     const prestataire = await this.prisma.prestataire.findUnique({
       where: { userId },
-      select: { id: true, nom: true },
+      select: { id: true, nom: true, telephone: true },
     });
     if (!prestataire) {
       throw new BadRequestException("Profil prestataire introuvable");
     }
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true },
+    });
     const offre = await this.prisma.offre.findUnique({
       where: { id: offreId, actif: true },
     });
@@ -331,6 +415,58 @@ export class AbonnementsService {
       throw new BadRequestException("Prix d'offre invalide pour le paiement");
     }
     const orderId = `abo_${prestataire.id}_${offre.id}_${String(Date.now())}`;
+
+    if (provider === "paydunya") {
+      const inv = await this.paydunya.createCheckoutInvoice({
+        totalAmountFcfa: amount,
+        description: `Abonnement ${offre.libelle} — ${prestataire.nom ?? prestataire.id}`,
+        storeName: process.env.PAYDUNYA_STORE_NAME?.trim() || "Mille Services",
+        callbackUrl: paydunyaIpnCallbackUrl(this.logger),
+        returnUrl: process.env.PAYDUNYA_RETURN_URL?.trim() || undefined,
+        cancelUrl: process.env.PAYDUNYA_CANCEL_URL?.trim() || undefined,
+        customData: {
+          kind: "abonnement",
+          offreId: offre.id,
+          prestataireId: prestataire.id,
+          userId,
+        },
+      });
+      return {
+        provider: "paydunya",
+        amountFcfa: amount,
+        invoiceToken: inv.invoiceToken,
+        checkoutUrl: inv.checkoutUrl,
+        description: offre.libelle,
+      };
+    }
+
+    if (useTouchpay) {
+      const intent = await this.touchpay.saveIntent({
+        orderId,
+        kind: "abonnement",
+        amountFcfa: amount,
+        meta: {
+          kind: "abonnement",
+          offreId: offre.id,
+          prestataireId: prestataire.id,
+          userId,
+        },
+        customer: {
+          email: user?.email || undefined,
+          lastName: prestataire.nom,
+          phone: prestataire.telephone || undefined,
+          city: "Dakar",
+        },
+      });
+      return {
+        provider: "touchpay",
+        amountFcfa: amount,
+        invoiceToken: intent.orderId,
+        checkoutUrl: intent.checkoutUrl ?? "",
+        description: offre.libelle,
+      };
+    }
+
     const inv = await this.samirpay.initPayment({ amountFcfa: amount, orderId });
     await this.samirpay.saveIntent({
       orderId,
@@ -346,6 +482,7 @@ export class AbonnementsService {
       },
     });
     return {
+      provider: "samirpay",
       amountFcfa: amount,
       invoiceToken: inv.publicToken,
       checkoutUrl: inv.checkoutUrl ?? "",
@@ -353,13 +490,26 @@ export class AbonnementsService {
     };
   }
 
+  async finalizeFromTouchpay(input: {
+    offreId: string;
+    prestataireId: string;
+    userId: string;
+    paidAmount: number;
+    invoiceToken: string;
+  }) {
+    return this.finalizeFromPaydunyaIpn({
+      ...input,
+      provider: "touchpay",
+    });
+  }
+
   /**
-   * Renvoie le lien SamirPay déjà créé. L’opérateur se choisit sur la page SamirPay.
+   * Renvoie le lien de paiement déjà créé (TouchPay / SamirPay). L’opérateur se choisit sur la page du prestataire.
    */
   async softPayAbonnement(userId: string, dto: SoftPayAbonnementDto) {
-    if (!this.samirpay.isConfigured()) {
+    if (!this.activePaymentProvider()) {
       throw new ServiceUnavailableException(
-        "Paiement SamirPay non configuré sur le serveur",
+        "Aucun prestataire de paiement configuré sur le serveur",
       );
     }
     const prestataire = await this.prisma.prestataire.findUnique({
@@ -380,11 +530,76 @@ export class AbonnementsService {
       throw new BadRequestException("Prix d'offre invalide pour le paiement");
     }
     const invoiceToken = dto.invoiceToken.trim();
-    const intent = await this.samirpay.findIntent(invoiceToken);
+    const intent =
+      (await this.touchpay.findIntent(invoiceToken)) ||
+      (await this.samirpay.findIntent(invoiceToken));
     const meta =
       intent?.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
         ? (intent.meta as Record<string, unknown>)
         : null;
+    if (!intent && this.paydunya.isConfigured()) {
+      const dbUser = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { email: true },
+      });
+      const email = (
+        dto.email?.trim() ||
+        dbUser?.email ||
+        "prestataire@milleservices.sn"
+      ).slice(0, 200);
+      const phone = dto.telephone.replace(/\s+/g, "");
+      const fullName = `${dto.prenom} ${dto.nom}`.trim();
+      let soft: PaydunyaSoftPayResponse;
+      switch (dto.method) {
+        case "orange_money_sn":
+          soft = await this.paydunya.softPayOrangeMoneySenegal({
+            customer_name: fullName,
+            customer_email: email,
+            phone_number: phone,
+            invoice_token: invoiceToken,
+          });
+          break;
+        case "free_money_sn":
+          soft = await this.paydunya.softPayFreeMoneySenegal({
+            customer_name: fullName,
+            customer_email: email,
+            phone_number: phone,
+            payment_token: invoiceToken,
+          });
+          break;
+        case "wave_sn":
+          soft = await this.paydunya.softPayWaveSenegal({
+            wave_senegal_fullName: fullName,
+            wave_senegal_email: email,
+            wave_senegal_phone: phone,
+            wave_senegal_payment_token: invoiceToken,
+          });
+          break;
+        default:
+          throw new BadRequestException("Moyen de paiement inconnu");
+      }
+      if (!soft.success) {
+        throw new BadRequestException(
+          typeof soft.message === "string" && soft.message.trim()
+            ? soft.message
+            : "Paiement mobile refusé par PayDunya",
+        );
+      }
+      return {
+        amountFcfa: amount,
+        invoiceToken,
+        description: offre.libelle,
+        provider: "paydunya",
+        softPay: {
+          url: soft.url,
+          other_url: soft.other_url,
+          return_url: soft.return_url,
+          message: soft.message,
+          fees: soft.fees,
+          currency: soft.currency,
+        },
+      };
+    }
     if (
       !intent ||
       intent.kind !== "abonnement" ||
@@ -392,12 +607,12 @@ export class AbonnementsService {
       meta?.userId !== userId
     ) {
       throw new BadRequestException(
-        "Paiement SamirPay introuvable. Relancez le paiement.",
+        "Paiement introuvable. Relancez le paiement.",
       );
     }
     const url = intent.checkoutUrl?.trim() || undefined;
     this.logger.log(
-      `Abonnement SamirPay lien offreId=${dto.offreId} method=${dto.method} url=${url ? "yes" : "no"}`,
+      `Abonnement lien de paiement offreId=${dto.offreId} method=${dto.method} url=${url ? "yes" : "no"}`,
     );
     return {
       amountFcfa: amount,
@@ -406,7 +621,7 @@ export class AbonnementsService {
       softPay: {
         url,
         message: url
-          ? "Ouvrez la page SamirPay pour valider le paiement."
+          ? "Ouvrez la page de paiement pour valider."
           : "Paiement initié. Validez-le dans votre application mobile money.",
       },
     };
@@ -421,6 +636,8 @@ export class AbonnementsService {
     userId: string;
     paidAmount: number;
     invoiceToken: string;
+    /** paydunya | touchpay | samirpay (défaut : samirpay) */
+    provider?: "paydunya" | "touchpay" | "samirpay";
   }) {
     const dup = await this.prisma.walletTransaction.findFirst({
       where: {
@@ -491,7 +708,7 @@ export class AbonnementsService {
         createdByUserId: input.userId,
         meta: {
           prestataireId: prestataire.id,
-          provider: "samirpay",
+          provider: input.provider ?? "samirpay",
           samirOrderId: input.invoiceToken,
           paydunyaInvoiceToken: input.invoiceToken,
         },
@@ -626,14 +843,14 @@ export class AbonnementsService {
   /**
    * Renouvellement d’abonnement par l’admin :
    *   - method = "cash"          → abonnement créé immédiatement, transaction wallet meta provider=cash.
-   *   - method = "wave_sn"|"orange_money_sn" → init SamirPay ; l’abonnement
+   *   - method = "wave_sn"|"orange_money_sn" → init du prestataire actif ; l’abonnement
    *     n’est créé qu’après confirmation du statut.
    */
   async adminRenouvelerAbonnement(params: {
     prestataireId: string;
     offreId: string;
     adminUserId: string;
-    method: "cash" | "wave_sn" | "orange_money_sn";
+    method: "cash" | "wave_sn" | "orange_money_sn" | "touchpay";
     telephone?: string;
   }) {
     const prestataire = await this.prisma.prestataire.findUnique({
@@ -668,9 +885,120 @@ export class AbonnementsService {
       });
     }
 
+    if (params.method === "touchpay" || this.activePaymentProvider() === "touchpay") {
+      if (!this.touchpay.isConfigured()) {
+        throw new ServiceUnavailableException("TouchPay non configuré sur le serveur");
+      }
+      const adminPrest = await this.prisma.prestataire.findUnique({
+        where: { id: prestataire.id },
+        select: { telephone: true, user: { select: { email: true } } },
+      });
+      const tpOrderId = `abo_${prestataire.id}_${offre.id}_${String(Date.now())}`;
+      const tpIntent = await this.touchpay.saveIntent({
+        orderId: tpOrderId,
+        kind: "abonnement",
+        amountFcfa: amount,
+        meta: {
+          kind: "abonnement",
+          offreId: offre.id,
+          prestataireId: prestataire.id,
+          userId: prestataire.userId,
+          initiatedByAdminUserId: params.adminUserId,
+        },
+        customer: {
+          email: adminPrest?.user?.email || undefined,
+          lastName: prestataire.nom ?? undefined,
+          phone: adminPrest?.telephone || undefined,
+          city: "Dakar",
+        },
+      });
+      return {
+        paymentStatus: "pending_payment" as const,
+        method: "touchpay" as const,
+        provider: "touchpay" as const,
+        amountFcfa: amount,
+        invoiceToken: tpIntent.orderId,
+        checkoutUrl: tpIntent.checkoutUrl ?? "",
+        message:
+          "Paiement initié. L’abonnement sera activé uniquement après confirmation du paiement.",
+      };
+    }
+
+    if (this.activePaymentProvider() === "paydunya") {
+      const adminPrest = await this.prisma.prestataire.findUnique({
+        where: { id: prestataire.id },
+        select: { telephone: true, user: { select: { email: true } } },
+      });
+      const phone = (params.telephone ?? adminPrest?.telephone ?? "")
+        .replace(/\s+/g, "")
+        .trim();
+      if (phone.length < 8) {
+        throw new BadRequestException(
+          "Numéro de téléphone requis pour un paiement mobile money",
+        );
+      }
+      const pdInvoice = await this.paydunya.createCheckoutInvoice({
+        totalAmountFcfa: amount,
+        description: `Abonnement ${offre.libelle} — ${prestataire.nom ?? prestataire.id}`,
+        storeName: process.env.PAYDUNYA_STORE_NAME?.trim() || "Mille Services",
+        callbackUrl: paydunyaIpnCallbackUrl(this.logger),
+        returnUrl: process.env.PAYDUNYA_RETURN_URL?.trim() || undefined,
+        cancelUrl: process.env.PAYDUNYA_CANCEL_URL?.trim() || undefined,
+        customData: {
+          kind: "abonnement",
+          offreId: offre.id,
+          prestataireId: prestataire.id,
+          userId: prestataire.userId,
+          initiatedByAdminUserId: params.adminUserId,
+        },
+      });
+      const fullName = prestataire.nom ?? "Prestataire";
+      const email = (
+        adminPrest?.user?.email || "prestataire@milleservices.sn"
+      ).slice(0, 200);
+      const soft: PaydunyaSoftPayResponse =
+        params.method === "wave_sn"
+          ? await this.paydunya.softPayWaveSenegal({
+              wave_senegal_fullName: fullName,
+              wave_senegal_email: email,
+              wave_senegal_phone: phone,
+              wave_senegal_payment_token: pdInvoice.invoiceToken,
+            })
+          : await this.paydunya.softPayOrangeMoneySenegal({
+              customer_name: fullName,
+              customer_email: email,
+              phone_number: phone,
+              invoice_token: pdInvoice.invoiceToken,
+            });
+      if (!soft.success) {
+        throw new BadRequestException(
+          typeof soft.message === "string" && soft.message.trim()
+            ? soft.message
+            : "Paiement mobile refusé par PayDunya",
+        );
+      }
+      return {
+        paymentStatus: "pending_payment" as const,
+        method: params.method,
+        amountFcfa: amount,
+        invoiceToken: pdInvoice.invoiceToken,
+        checkoutUrl: pdInvoice.checkoutUrl,
+        message:
+          "Paiement initié. L’abonnement sera activé uniquement après confirmation PayDunya.",
+        softPay: {
+          url: soft.url,
+          other_url: soft.other_url,
+          return_url: soft.return_url,
+          message: soft.message,
+          fees: soft.fees,
+          currency: soft.currency,
+        },
+      };
+    }
+
     if (!this.samirpay.isConfigured()) {
       throw new ServiceUnavailableException(
-        "Paiement SamirPay non configuré sur le serveur",
+        "Aucun prestataire de paiement configuré sur le serveur",
       );
     }
 
@@ -695,7 +1023,7 @@ export class AbonnementsService {
     });
 
     this.logger.log(
-      `Admin renouvellement SamirPay OK method=${params.method} prestataire=${prestataire.id} amount=${amount}`,
+      `Admin renouvellement OK method=${params.method} prestataire=${prestataire.id} amount=${amount}`,
     );
 
     return {
@@ -706,17 +1034,17 @@ export class AbonnementsService {
       invoiceToken: invoice.publicToken,
       checkoutUrl: invoice.checkoutUrl ?? "",
       message:
-        "Paiement initié. L’abonnement sera activé uniquement après confirmation SamirPay.",
+        "Paiement initié. L’abonnement sera activé uniquement après confirmation du paiement.",
       softPay: {
         url: invoice.checkoutUrl,
         message: invoice.checkoutUrl
-          ? "Ouvrez la page SamirPay pour valider le paiement."
+          ? "Ouvrez la page de paiement pour valider."
           : "Paiement initié. Validez-le dans l’application mobile money.",
       },
     };
   }
 
-  /** Admin : vérifie si SamirPay a soldé le paiement (abonnement créé). */
+  /** Admin : vérifie si le paiement est soldé le paiement (abonnement créé). */
   async adminIsInvoicePaid(prestataireId: string, invoiceToken: string) {
     const prestataire = await this.prisma.prestataire.findUnique({
       where: { id: prestataireId },
