@@ -933,59 +933,109 @@ export class AdminController {
       }
     }
 
-    let sentCount = 0;
-    let skippedCount = 0;
-    let failedCount = 0;
-    const recipients: Array<{
-      userId: string;
-      role: string;
-      name: string;
-      phone: string;
-      status: "SENT" | "SKIPPED" | "FAILED";
-    }> = [];
+    type RecipientRow = Target & {
+      status: "PENDING" | "SENT" | "FAILED";
+    };
+    const recipients: RecipientRow[] = targets.map((t) => ({
+      ...t,
+      status: "PENDING" as const,
+    }));
 
-    // Envoi séquentiel pour éviter de saturer l’API Yas.
-    for (const t of targets) {
-      const ok = await this.sms.send(t.phone, message);
-      if (ok) {
-        sentCount += 1;
-        recipients.push({ ...t, status: "SENT" });
-      } else {
-        // numéro invalide ou API → FAILED (skipped si plus de destinataires au départ sans téléphone déjà filtrés)
-        failedCount += 1;
-        recipients.push({ ...t, status: "FAILED" });
-      }
-    }
-
-    if (!targets.length) {
-      skippedCount = 0;
-    }
-
+    // La campagne est créée tout de suite ; l'envoi se poursuit en arrière-plan
+    // (des centaines de SMS dépasseraient le délai d'une requête HTTP).
     const campaign = await this.prisma.smsCampaign.create({
       data: {
         message,
         audience,
-        sentCount,
-        skippedCount,
-        failedCount,
+        sentCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
         createdBy: admin?.userId ?? null,
         recipients,
       },
     });
 
     this.logger.log(
-      `[SMS] campagne ${campaign.id} audience=${audience} sent=${sentCount} failed=${failedCount}`,
+      `[SMS] campagne ${campaign.id} audience=${audience} lancée (${targets.length} destinataires)`,
     );
+
+    if (targets.length) {
+      void this.runSmsCampaign(campaign.id, message, recipients).catch((e) =>
+        this.logger.error(
+          `[SMS] campagne ${campaign.id} interrompue: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        ),
+      );
+    }
 
     return {
       ok: true,
       id: campaign.id,
       audience,
-      sent: sentCount,
-      failed: failedCount,
-      skipped: skippedCount,
+      async: true,
+      sent: 0,
+      failed: 0,
+      skipped: 0,
       totalTargets: targets.length,
     };
+  }
+
+  /** Envoi en arrière-plan (concurrence limitée), progression enregistrée en base. */
+  private async runSmsCampaign(
+    campaignId: string,
+    message: string,
+    recipients: Array<{
+      userId: string;
+      role: string;
+      name: string;
+      phone: string;
+      status: "PENDING" | "SENT" | "FAILED";
+    }>,
+  ) {
+    const CONCURRENCY = 3;
+    const FLUSH_EVERY = 10;
+    let sentCount = 0;
+    let failedCount = 0;
+    let done = 0;
+    let next = 0;
+
+    const flush = async () => {
+      await this.prisma.smsCampaign.update({
+        where: { id: campaignId },
+        data: { sentCount, failedCount, recipients },
+      });
+    };
+
+    const worker = async () => {
+      while (true) {
+        const i = next;
+        next += 1;
+        if (i >= recipients.length) return;
+        const r = recipients[i];
+        let ok = false;
+        try {
+          ok = await this.sms.send(r.phone, message);
+        } catch {
+          ok = false;
+        }
+        r.status = ok ? "SENT" : "FAILED";
+        if (ok) sentCount += 1;
+        else failedCount += 1;
+        done += 1;
+        if (done % FLUSH_EVERY === 0) {
+          await flush().catch(() => undefined);
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, recipients.length) }, worker),
+    );
+    await flush();
+    this.logger.log(
+      `[SMS] campagne ${campaignId} terminée sent=${sentCount} failed=${failedCount}`,
+    );
   }
 
   @Get("notifications/sms")
@@ -1012,6 +1062,11 @@ export class AdminController {
         sentCount: r.sentCount,
         skippedCount: r.skippedCount,
         failedCount: r.failedCount,
+        pendingCount: Array.isArray(r.recipients)
+          ? (r.recipients as Array<{ status?: string }>).filter(
+              (x) => x?.status === "PENDING",
+            ).length
+          : 0,
         createdBy: r.createdBy,
         createdAt: r.createdAt.toISOString(),
         recipients: r.recipients,
