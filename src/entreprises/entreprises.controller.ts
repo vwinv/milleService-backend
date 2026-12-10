@@ -122,6 +122,19 @@ export class EntreprisesController {
     );
   }
 
+  /** Offre sur devis : le client accepte, refuse ou demande une modification. */
+  @Post("souscriptions/suivi/devis")
+  repondreDevis(
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body() body: { token?: string; action?: string; message?: string },
+  ) {
+    const token = this.extractSuiviToken(headers, body?.token);
+    return this.entreprisesService.repondreDevisSuivi(token, {
+      action: body?.action,
+      message: body?.message,
+    });
+  }
+
   /** Indique qu’un suivi protégé est requis (référence seule). */
   @Get("souscriptions/:reference")
   getSouscription(@Param("reference") reference: string) {

@@ -331,6 +331,87 @@ export class MailService {
     });
   }
 
+  /** Offre sur devis : le devis est disponible dans l’espace de suivi. */
+  async sendSouscriptionDevis(params: {
+    to: string;
+    representant: string;
+    entrepriseNom: string;
+    reference: string;
+    montantLabel: string;
+    valideJusquau?: string | null;
+  }): Promise<boolean> {
+    const prenom = params.representant.trim() || "bonjour";
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const suiviUrl = `${site}/suivi-souscription`;
+    const validite = params.valideJusquau
+      ? `<li>Valable jusqu’au : <strong>${this.escape(params.valideJusquau)}</strong></li>`
+      : "";
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">Bonjour <strong>${this.escape(prenom)}</strong>,</p>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Votre devis pour le dossier <strong>${this.escape(params.reference)}</strong>
+        (<strong>${this.escape(params.entrepriseNom)}</strong>) est disponible.
+      </p>
+      <ul style="margin:0 0 14px;padding-left:18px;font-size:14px;line-height:1.6;color:#4A5072;">
+        <li>Montant : <strong>${this.escape(params.montantLabel)}</strong></li>
+        ${validite}
+      </ul>
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        Consultez-le depuis l’espace de suivi : vous pouvez l’accepter, le refuser
+        ou demander une modification.
+      </p>
+      <p style="margin:0;font-size:15px;line-height:1.6;">
+        <a href="${this.escape(suiviUrl)}" style="color:#2F6BFF;font-weight:700;">Ouvrir le suivi</a>
+      </p>
+    `;
+    return this.sendMail({
+      to: params.to,
+      subject: `Votre devis — ${params.reference}`,
+      html: this.wrapHtml("Votre devis", body),
+      text: `Bonjour ${prenom},\n\nVotre devis (${params.montantLabel}) pour le dossier ${params.reference} est disponible. Suivi : ${suiviUrl}\n`,
+    });
+  }
+
+  /** Notif admin : réponse du client à un devis. */
+  async sendAdminDevisReponse(params: {
+    reference: string;
+    entrepriseNom: string;
+    action: "accepte" | "refuse" | "modification";
+    message?: string | null;
+  }): Promise<boolean> {
+    const to = this.getAdminNotifyEmail();
+    if (!to) {
+      this.logger.warn(
+        "ADMIN_NOTIFY_EMAIL / SMTP_USER manquant : notif devis non envoyée.",
+      );
+      return false;
+    }
+    const site = this.getSiteUrl().replace(/\/$/, "");
+    const label =
+      params.action === "accepte"
+        ? "a accepté le devis"
+        : params.action === "refuse"
+          ? "a refusé le devis"
+          : "demande une modification du devis";
+    const msg = params.message?.trim()
+      ? `<p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#4A5072;">Message : ${this.escape(params.message.trim())}</p>`
+      : "";
+    const body = `
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.6;">
+        <strong>${this.escape(params.entrepriseNom)}</strong> (dossier
+        <strong>${this.escape(params.reference)}</strong>) ${label}.
+      </p>
+      ${msg}
+      <p style="margin:12px 0 0;font-size:13px;color:#8B8EA3;">${this.escape(site)}/admin/souscriptions-entreprises</p>
+    `;
+    return this.sendMail({
+      to,
+      subject: `[Admin] Devis — ${params.reference}`,
+      html: this.wrapHtml("Réponse au devis", body),
+      text: `${params.entrepriseNom} (${params.reference}) ${label}. ${params.message ?? ""}`,
+    });
+  }
+
   async sendSouscriptionContratEnvoye(params: {
     to: string;
     representant: string;

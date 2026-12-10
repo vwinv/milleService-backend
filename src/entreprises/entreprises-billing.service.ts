@@ -162,7 +162,12 @@ export class EntreprisesBillingService {
     }
 
     // Facture du mois courant (si offre tarifée)
-    const priceHt = e.offre?.price != null ? Number(e.offre.price) : null;
+    const priceHt =
+      e.prixConvenuHt != null
+        ? Number(e.prixConvenuHt)
+        : e.offre?.price != null
+          ? Number(e.offre.price)
+          : null;
     if (priceHt != null && priceHt > 0) {
       const created = await this.ensureMonthInvoice(e.id, today, priceHt);
       if (created) invoiceCreated = true;

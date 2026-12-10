@@ -36,6 +36,7 @@ import { CreerEntrepriseDemandeDto } from "./dto/creer-demande.dto.js";
 import { InitFactureStripeDto } from "./dto/init-facture-stripe.dto.js";
 import { InitFactureSamirPayDto } from "./dto/init-facture-samirpay.dto.js";
 import { collapseDuplicateNameTokens } from "../common/display-name.util.js";
+import { buildComparaison } from "./offres-comparaison.util.js";
 import { ControlesQualiteService } from "../controles-qualite/controles-qualite.service.js";
 
 /** Parcours public / admin : étude → contrat → activation. */
@@ -47,10 +48,21 @@ const SOUSCRIPTION_STEPS: StatutSouscriptionEntreprise[] = [
   StatutSouscriptionEntreprise.ACTIVE,
 ];
 
+/** Offre « sur devis » : une étape devis s'intercale avant l'acceptation. */
+function stepsFor(surDevis: boolean): StatutSouscriptionEntreprise[] {
+  if (!surDevis) return SOUSCRIPTION_STEPS;
+  return [
+    StatutSouscriptionEntreprise.EN_ETUDE,
+    StatutSouscriptionEntreprise.DEVIS_ENVOYE,
+    ...SOUSCRIPTION_STEPS.slice(1),
+  ];
+}
+
 const STEP_LABELS: Record<string, string> = {
   RECUE: "Étude du dossier",
   EN_ETUDE: "Étude du dossier",
   DOCS_DEMANDES: "Documents à corriger",
+  DEVIS_ENVOYE: "Devis",
   ACCEPTEE: "Dossier accepté",
   CONTRAT_ENVOYE: "Contrat à signer",
   CONTRAT_SIGNE: "Contrat signé",
@@ -67,6 +79,8 @@ const STEP_MESSAGES: Record<StatutSouscriptionEntreprise, string> = {
     "Un conseiller étudie votre dossier et vos pièces jointes.",
   DOCS_DEMANDES:
     "Des documents doivent être mis à jour. Connectez-vous à l’espace de suivi pour les remplacer.",
+  DEVIS_ENVOYE:
+    "Votre devis est disponible. Consultez-le, puis acceptez-le, refusez-le ou demandez une modification.",
   ACCEPTEE:
     "Votre dossier est accepté. Le contrat vous sera transmis prochainement.",
   CONTRAT_ENVOYE:
@@ -253,6 +267,9 @@ export class EntreprisesService {
     nineaNumero?: string | null;
     rccmNumero?: string | null;
     info?: string | null;
+    /** Offre sur devis : conditions convenues (prioritaires sur l'offre). */
+    devisMontant?: Prisma.Decimal | null;
+    devisDureeMois?: number | null;
     offre: {
       name: string;
       price: Prisma.Decimal | null;
@@ -269,7 +286,14 @@ export class EntreprisesService {
     const included = Array.isArray(row.offre.included)
       ? row.offre.included.map((x) => String(x)).filter(Boolean).join(", ")
       : "";
-    const priceLabel = this.formatPriceLabel(row.offre.price);
+    const hasDevis = row.devisMontant != null && Number(row.devisMontant) > 0;
+    const priceLabel = hasDevis
+      ? this.formatPriceLabel(row.devisMontant!)
+      : this.formatPriceLabel(row.offre.price);
+    const dureeLabel =
+      hasDevis && row.devisDureeMois && row.devisDureeMois > 0
+        ? `${row.devisDureeMois} mois`
+        : "2 ans";
     const services =
       included ||
       row.offre.description?.trim() ||
@@ -292,18 +316,18 @@ export class EntreprisesService {
       nbComptes: "1",
       optionsComplementaires: "Néant",
       dateDemarrage: "Date de signature électronique",
-      dureeSouscription: "2 ans",
+      dureeSouscription: dureeLabel,
       montantAbonnement: priceLabel === "Sur devis" ? "Sur devis" : priceLabel,
-      montantHtTtc: "TTC",
+      montantHtTtc: hasDevis ? "HT" : "TTC",
       fraisMiseEnService: "Néant",
       periodiciteFacturation: row.offre.unit || "mensuel",
       delaiPaiement:
         "Échéance stricte : tout retard de paiement, même d’un jour, entraîne la suspension immédiate des services.",
       modalitesParticulieres: "Néant",
       datePriseEffet: "Date de signature électronique",
-      dureeContrat: "2 ans",
+      dureeContrat: dureeLabel,
       modalitesRenouvellement:
-        "Contrat conclu pour 2 ans, renouvelable. À l’approche de l’échéance, Mille Services notifie l’administrateur pour procéder au renouvellement.",
+        `Contrat conclu pour ${dureeLabel}, renouvelable. À l’approche de l’échéance, Mille Services notifie l’administrateur pour procéder au renouvellement.`,
       modePaiement: "Mobile money / carte bancaire",
       modalitesReclamations:
         "Toute réclamation est adressée par message via l’espace entreprise. Les parties recherchent d’abord une solution amiable, conformément au droit applicable.",
@@ -383,21 +407,15 @@ export class EntreprisesService {
   }
 
   async listOffresPubliques() {
-    const [offres, comparaison] = await Promise.all([
-      this.prisma.offreEntreprise.findMany({
-        where: { actif: true },
-        orderBy: [{ ordre: "asc" }, { createdAt: "asc" }],
-      }),
-      this.prisma.offreEntrepriseComparaison.findMany({
-        orderBy: { ordre: "asc" },
-      }),
-    ]);
+    const offres = await this.prisma.offreEntreprise.findMany({
+      where: { actif: true },
+      orderBy: [{ ordre: "asc" }, { createdAt: "asc" }],
+    });
+    const items = offres.map((o) => this.mapOffre(o));
     return {
-      items: offres.map((o) => this.mapOffre(o)),
-      comparaison: comparaison.map((c) => ({
-        libelle: c.libelle,
-        valeurs: this.asStringArray(c.valeurs),
-      })),
+      items,
+      // Généré depuis les offres actives : toujours aligné sur les colonnes affichées.
+      comparaison: buildComparaison(items),
     };
   }
 
@@ -993,6 +1011,14 @@ export class EntreprisesService {
     contratSigneAt?: Date | null;
     signatureNom?: string | null;
     signatureUrl?: string | null;
+    devisMontant?: Prisma.Decimal | null;
+    devisDureeMois?: number | null;
+    devisValideJusquau?: Date | null;
+    devisNote?: string | null;
+    devisUrl?: string | null;
+    devisEnvoyeAt?: Date | null;
+    devisAccepteAt?: Date | null;
+    devisReponseNote?: string | null;
     createdAt: Date;
     updatedAt: Date;
     entrepriseId: string | null;
@@ -1008,6 +1034,8 @@ export class EntreprisesService {
     documents?: SouscriptionDocRow[];
   }) {
     const displayStatut = normalizeSouscriptionStatut(s.statut);
+    const surDevis = s.offre.price == null;
+    const steps = stepsFor(surDevis);
     const timelineStatut =
       displayStatut === StatutSouscriptionEntreprise.DOCS_DEMANDES ||
       displayStatut === StatutSouscriptionEntreprise.RECUE
@@ -1017,7 +1045,7 @@ export class EntreprisesService {
           : displayStatut === StatutSouscriptionEntreprise.REFUSEE
             ? StatutSouscriptionEntreprise.REFUSEE
             : displayStatut;
-    const stepIndex = SOUSCRIPTION_STEPS.indexOf(timelineStatut);
+    const stepIndex = steps.indexOf(timelineStatut);
     const motif = s.motifAdmin?.trim() || "";
     let message = STEP_MESSAGES[displayStatut];
     if (
@@ -1046,6 +1074,8 @@ export class EntreprisesService {
         nineaNumero: s.nineaNumero,
         rccmNumero: s.rccmNumero,
         info: s.info,
+        devisMontant: s.devisMontant,
+        devisDureeMois: s.devisDureeMois,
         offre: s.offre,
       });
     } catch {
@@ -1089,7 +1119,9 @@ export class EntreprisesService {
       entrepriseId: s.entrepriseId,
       createdAt: s.createdAt.toISOString(),
       updatedAt: s.updatedAt.toISOString(),
-      timeline: SOUSCRIPTION_STEPS.map((st, i) => ({
+      surDevis,
+      devis: surDevis ? this.mapDevis(s) : null,
+      timeline: steps.map((st, i) => ({
         statut: st,
         label: STEP_LABELS[st] || st,
         done:
@@ -1104,6 +1136,36 @@ export class EntreprisesService {
               ? st === StatutSouscriptionEntreprise.CONTRAT_ENVOYE
               : displayStatut === st),
       })),
+    };
+  }
+
+  private mapDevis(s: {
+    devisMontant?: Prisma.Decimal | null;
+    devisDureeMois?: number | null;
+    devisValideJusquau?: Date | null;
+    devisNote?: string | null;
+    devisUrl?: string | null;
+    devisEnvoyeAt?: Date | null;
+    devisAccepteAt?: Date | null;
+    devisReponseNote?: string | null;
+  }) {
+    if (s.devisMontant == null) return null;
+    const montant = Number(s.devisMontant);
+    const expire =
+      s.devisValideJusquau != null &&
+      !s.devisAccepteAt &&
+      s.devisValideJusquau.getTime() < Date.now() - 24 * 3600 * 1000;
+    return {
+      montant,
+      montantLabel: `${this.formatPriceLabel(s.devisMontant)} F HT / mois`,
+      dureeMois: s.devisDureeMois ?? null,
+      valideJusquau: s.devisValideJusquau?.toISOString().slice(0, 10) ?? null,
+      expire,
+      note: s.devisNote ?? "",
+      url: s.devisUrl ?? null,
+      envoyeAt: s.devisEnvoyeAt?.toISOString() ?? null,
+      accepteAt: s.devisAccepteAt?.toISOString() ?? null,
+      reponseNote: s.devisReponseNote ?? "",
     };
   }
 
@@ -1377,6 +1439,13 @@ export class EntreprisesService {
     if (statut === StatutSouscriptionEntreprise.ACTIVE) {
       return this.activerSouscription(id);
     }
+    if (
+      statut === StatutSouscriptionEntreprise.ACCEPTEE ||
+      statut === StatutSouscriptionEntreprise.CONTRAT_ENVOYE ||
+      statut === StatutSouscriptionEntreprise.CONTRAT_SIGNE
+    ) {
+      this.assertDevisAccepteSiSurDevis(existing);
+    }
     const data: Prisma.SouscriptionEntrepriseUpdateInput = { statut };
     if (motifAdmin !== undefined) {
       data.motifAdmin = motifAdmin.trim() || null;
@@ -1522,6 +1591,15 @@ export class EntreprisesService {
       );
     if (!allValides) return;
 
+    // Offre sur devis : pas d'acceptation automatique tant que le devis n'est pas accepté.
+    if (row.offre.price == null && !row.devisAccepteAt) return;
+
+    await this.accepterEtGenererContrat(souscriptionId);
+  }
+
+  /** Dossier accepté + brouillon de contrat généré (docs validés, et devis accepté si sur devis). */
+  private async accepterEtGenererContrat(souscriptionId: string) {
+    const row = await this.loadSouscriptionById(souscriptionId);
     const contratData = await this.buildDefaultContratData(row);
 
     let contratUrl = row.contratUrl;
@@ -1562,9 +1640,239 @@ export class EntreprisesService {
       .catch(() => undefined);
   }
 
+  // ---------------------------------------------------------------------------
+  // Offres « sur devis » : envoi du devis, réponse du client
+  // ---------------------------------------------------------------------------
+
+  /** Une offre sur devis ne peut pas passer à l'acceptation / au contrat sans devis accepté. */
+  private assertDevisAccepteSiSurDevis(row: {
+    devisAccepteAt?: Date | null;
+    offre: { price: Prisma.Decimal | null };
+  }) {
+    if (row.offre.price == null && !row.devisAccepteAt) {
+      throw new BadRequestException(
+        "Offre sur devis : envoyez le devis et attendez son acceptation avant d’accepter le dossier ou d’envoyer le contrat.",
+      );
+    }
+  }
+
+  private formatDateFr(d: Date): string {
+    return d.toLocaleDateString("fr-FR", {
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+  }
+
+  async envoyerDevisAdmin(
+    id: string,
+    body: {
+      montant?: number | string;
+      dureeMois?: number | string | null;
+      valideJusquau?: string | null;
+      note?: string | null;
+      url?: string | null;
+    },
+  ) {
+    const row = await this.loadSouscriptionById(id);
+    if (row.offre.price != null) {
+      throw new BadRequestException(
+        "Cette offre a un prix fixe : aucun devis à établir.",
+      );
+    }
+    const statut = normalizeSouscriptionStatut(row.statut);
+    if (
+      statut !== StatutSouscriptionEntreprise.EN_ETUDE &&
+      statut !== StatutSouscriptionEntreprise.DOCS_DEMANDES &&
+      statut !== StatutSouscriptionEntreprise.DEVIS_ENVOYE
+    ) {
+      throw new BadRequestException(
+        "Le devis ne peut être envoyé qu’au stade « étude du dossier ».",
+      );
+    }
+    const docs = row.documents || [];
+    const allValides = REQUIRED_DOC_TYPES.every((type) =>
+      docs.some(
+        (d) =>
+          d.type === type && d.statut === StatutDocumentSouscription.VALIDE,
+      ),
+    );
+    if (!allValides) {
+      throw new BadRequestException(
+        "Validez d’abord tous les documents du dossier avant d’envoyer le devis.",
+      );
+    }
+
+    const montant = Math.round(Number(body.montant));
+    if (!Number.isFinite(montant) || montant <= 0) {
+      throw new BadRequestException("Montant du devis invalide.");
+    }
+    let dureeMois: number | null = null;
+    if (body.dureeMois != null && String(body.dureeMois).trim() !== "") {
+      dureeMois = Math.round(Number(body.dureeMois));
+      if (!Number.isFinite(dureeMois) || dureeMois < 1 || dureeMois > 120) {
+        throw new BadRequestException("Durée d’engagement invalide.");
+      }
+    }
+    let valideJusquau: Date | null = null;
+    if (body.valideJusquau) {
+      valideJusquau = new Date(`${String(body.valideJusquau).slice(0, 10)}T00:00:00.000Z`);
+      if (Number.isNaN(valideJusquau.getTime())) {
+        throw new BadRequestException("Date de validité invalide.");
+      }
+      if (valideJusquau.getTime() < Date.now() - 24 * 3600 * 1000) {
+        throw new BadRequestException(
+          "La date de validité du devis est déjà passée.",
+        );
+      }
+    }
+    const url = body.url?.trim()
+      ? this.assertPdfUrl(body.url, "Devis")
+      : null;
+
+    const updated = await this.prisma.souscriptionEntreprise.update({
+      where: { id },
+      data: {
+        statut: StatutSouscriptionEntreprise.DEVIS_ENVOYE,
+        devisMontant: montant,
+        devisDureeMois: dureeMois,
+        devisValideJusquau: valideJusquau,
+        devisNote: body.note?.trim() || null,
+        devisUrl: url,
+        devisEnvoyeAt: new Date(),
+        devisAccepteAt: null,
+        devisReponseNote: null,
+        motifAdmin: null,
+      },
+      include: { offre: true, documents: true },
+    });
+
+    void this.mail
+      .sendSouscriptionDevis({
+        to: updated.email,
+        representant: updated.representant,
+        entrepriseNom: updated.entrepriseNom,
+        reference: updated.reference,
+        montantLabel: `${this.formatPriceLabel(updated.devisMontant)} F HT / mois`,
+        valideJusquau: valideJusquau ? this.formatDateFr(valideJusquau) : null,
+      })
+      .catch((e) =>
+        this.logger.warn(
+          `E-mail devis non envoyé (${updated.reference}): ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        ),
+      );
+
+    return await this.mapSouscription(updated);
+  }
+
+  /** Accord obtenu hors ligne (téléphone, e-mail) : l'admin enregistre l'acceptation. */
+  async accepterDevisAdmin(id: string) {
+    const row = await this.loadSouscriptionById(id);
+    if (
+      normalizeSouscriptionStatut(row.statut) !==
+        StatutSouscriptionEntreprise.DEVIS_ENVOYE ||
+      row.devisMontant == null
+    ) {
+      throw new BadRequestException("Aucun devis en attente de réponse.");
+    }
+    await this.validerAcceptationDevis(row.id);
+    return this.getSouscriptionAdmin(id);
+  }
+
+  private async validerAcceptationDevis(id: string) {
+    await this.prisma.souscriptionEntreprise.update({
+      where: { id },
+      data: { devisAccepteAt: new Date(), devisReponseNote: null },
+    });
+    await this.accepterEtGenererContrat(id);
+  }
+
+  async repondreDevisSuivi(
+    token: string,
+    body: { action?: string; message?: string },
+  ) {
+    const id = this.verifySuiviToken(token);
+    const row = await this.loadSouscriptionById(id);
+    if (
+      normalizeSouscriptionStatut(row.statut) !==
+        StatutSouscriptionEntreprise.DEVIS_ENVOYE ||
+      row.devisMontant == null
+    ) {
+      throw new BadRequestException("Aucun devis en attente de réponse.");
+    }
+    const action = String(body.action || "").trim();
+    const message = String(body.message || "").trim().slice(0, 2000);
+
+    if (action === "accepter") {
+      if (
+        row.devisValideJusquau &&
+        row.devisValideJusquau.getTime() < Date.now() - 24 * 3600 * 1000
+      ) {
+        throw new BadRequestException(
+          "Ce devis a expiré. Contactez-nous pour obtenir un nouveau devis.",
+        );
+      }
+      await this.validerAcceptationDevis(id);
+      void this.mail
+        .sendAdminDevisReponse({
+          reference: row.reference,
+          entrepriseNom: row.entrepriseNom,
+          action: "accepte",
+        })
+        .catch(() => undefined);
+    } else if (action === "refuser") {
+      await this.prisma.souscriptionEntreprise.update({
+        where: { id },
+        data: {
+          statut: StatutSouscriptionEntreprise.REFUSEE,
+          devisReponseNote: message || null,
+          motifAdmin: message
+            ? `Devis refusé par le client : ${message}`
+            : "Devis refusé par le client.",
+        },
+      });
+      void this.mail
+        .sendAdminDevisReponse({
+          reference: row.reference,
+          entrepriseNom: row.entrepriseNom,
+          action: "refuse",
+          message,
+        })
+        .catch(() => undefined);
+    } else if (action === "modifier") {
+      if (message.length < 5) {
+        throw new BadRequestException(
+          "Indiquez ce que vous souhaitez modifier dans le devis.",
+        );
+      }
+      await this.prisma.souscriptionEntreprise.update({
+        where: { id },
+        data: {
+          statut: StatutSouscriptionEntreprise.EN_ETUDE,
+          devisReponseNote: message,
+        },
+      });
+      void this.mail
+        .sendAdminDevisReponse({
+          reference: row.reference,
+          entrepriseNom: row.entrepriseNom,
+          action: "modification",
+          message,
+        })
+        .catch(() => undefined);
+    } else {
+      throw new BadRequestException("Action invalide.");
+    }
+
+    return await this.mapSouscription(await this.loadSouscriptionById(id));
+  }
+
   /** Régénère le PDF depuis les données de souscription (aucune édition libre). */
   async updateContratDraftAdmin(id: string) {
     const row = await this.loadSouscriptionById(id);
+    this.assertDevisAccepteSiSurDevis(row);
     const statut = normalizeSouscriptionStatut(row.statut);
     if (
       statut !== StatutSouscriptionEntreprise.ACCEPTEE &&
@@ -1613,6 +1921,7 @@ export class EntreprisesService {
     },
   ) {
     const row = await this.loadSouscriptionById(id);
+    this.assertDevisAccepteSiSurDevis(row);
     const statut = normalizeSouscriptionStatut(row.statut);
     if (
       statut !== StatutSouscriptionEntreprise.ACCEPTEE &&
@@ -1882,6 +2191,14 @@ export class EntreprisesService {
         });
         entrepriseId = user.entreprise!.id;
       }
+    }
+
+    // Prix convenu par devis : sert de base à la facturation mensuelle.
+    if (entrepriseId) {
+      await this.prisma.entreprise.update({
+        where: { id: entrepriseId },
+        data: { prixConvenuHt: sub.devisMontant ?? null },
+      });
     }
 
     const updated = await this.prisma.souscriptionEntreprise.update({

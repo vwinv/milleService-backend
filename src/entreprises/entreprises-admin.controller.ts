@@ -181,6 +181,28 @@ export class EntreprisesAdminController {
     });
   }
 
+  /** Offre sur devis : établit et envoie le devis au client. */
+  @Post("souscriptions-entreprises/:id/devis")
+  envoyerDevis(
+    @Param("id") id: string,
+    @Body()
+    body: {
+      montant?: number | string;
+      dureeMois?: number | string | null;
+      valideJusquau?: string | null;
+      note?: string | null;
+      url?: string | null;
+    },
+  ) {
+    return this.entreprisesService.envoyerDevisAdmin(id, body || {});
+  }
+
+  /** Enregistre l'acceptation du devis obtenue hors ligne. */
+  @Post("souscriptions-entreprises/:id/devis/accepter")
+  accepterDevis(@Param("id") id: string) {
+    return this.entreprisesService.accepterDevisAdmin(id);
+  }
+
   @Patch("souscriptions-entreprises/:id/contrat")
   updateContratDraft(@Param("id") id: string) {
     return this.entreprisesService.updateContratDraftAdmin(id);

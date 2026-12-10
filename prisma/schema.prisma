@@ -912,6 +912,8 @@ enum StatutSouscriptionEntreprise {
   RECUE
   EN_ETUDE
   DOCS_DEMANDES
+  /// Offre « sur devis » : devis envoyé au client, en attente de sa réponse.
+  DEVIS_ENVOYE
   ACCEPTEE
   CONTRAT_ENVOYE
   CONTRAT_SIGNE
@@ -960,6 +962,16 @@ model SouscriptionEntreprise {
   /// Message admin (refus, documents à corriger, etc.).
   motifAdmin        String?                      @map("motif_admin") @db.Text
   /// Champs du contrat généré (modèle Mille Services), éditables avant envoi.
+  /// Offre sur devis : montant mensuel HT convenu (FCFA).
+  devisMontant      Decimal?                     @map("devis_montant") @db.Decimal(12, 2)
+  devisDureeMois    Int?                         @map("devis_duree_mois")
+  devisValideJusquau DateTime?                   @map("devis_valide_jusquau") @db.Date
+  devisNote         String?                      @map("devis_note") @db.Text
+  devisUrl          String?                      @map("devis_url")
+  devisEnvoyeAt     DateTime?                    @map("devis_envoye_at")
+  devisAccepteAt    DateTime?                    @map("devis_accepte_at")
+  /// Message du client (demande de modification / refus du devis).
+  devisReponseNote  String?                      @map("devis_reponse_note") @db.Text
   contratData       Json?                        @map("contrat_data")
   contratUrl        String?                      @map("contrat_url")
   contratEnvoyeAt   DateTime?                    @map("contrat_envoye_at")
@@ -1016,6 +1028,8 @@ model Entreprise {
   dateFin      DateTime? @map("date_fin") @db.Date
   /// Services (nouvelles demandes) bloqués si facture mensuelle impayée après échéance.
   servicesSuspended Boolean   @default(false) @map("services_suspended")
+  /// Prix mensuel HT convenu par devis (prioritaire sur le prix de l'offre).
+  prixConvenuHt     Decimal?  @map("prix_convenu_ht") @db.Decimal(12, 2)
   /// Dernier envoi d’alerte J-10 (fin d’abonnement).
   remindedJ10At     DateTime? @map("reminded_j10_at")
   actif        Boolean   @default(true)
