@@ -27,7 +27,6 @@ import { AbonnementsService } from "../abonnements/abonnements.service.js";
 import { WalletsService } from "../wallets/wallets.service.js";
 import { PointsService } from "../points/points.service.js";
 import { RetentionNotificationsService } from "../notifications/retention-notifications.service.js";
-import { MailService } from "../mail/mail.service.js";
 import { YasSmsService } from "../sms/yas-sms.service.js";
 import { randomInt } from "crypto";
 import {
@@ -50,7 +49,6 @@ export class AuthService {
     private readonly walletsService: WalletsService,
     private readonly points: PointsService,
     private readonly retention: RetentionNotificationsService,
-    private readonly mail: MailService,
     private readonly sms: YasSmsService,
   ) {}
 
@@ -790,18 +788,12 @@ export class AuthService {
     const smsText = `Mille Services : votre code de réinitialisation est ${code}. Valable 10 minutes.`;
     const phoneForSms =
       user.particulier?.telephone || user.prestataire?.telephone || dto.telephone;
+    // Code envoyé uniquement par SMS, côté serveur.
     const smsOk = await this.sms.send(phoneForSms, smsText).catch(() => false);
-    const mailOk = await this.mail
-      .sendMail({
-        to: email,
-        subject: "Code de réinitialisation — Mille Services",
-        html: `<p>Votre code de réinitialisation est <strong>${code}</strong>.</p><p>Il est valable 10 minutes. Si vous n’êtes pas à l’origine de cette demande, ignorez cet e-mail.</p>`,
-      })
-      .catch(() => false);
 
-    if (!smsOk && !mailOk) {
+    if (!smsOk) {
       this.logger.warn(
-        `Password reset OTP non délivré (sms+mail) pour userId=${user.id}`,
+        `Password reset OTP non délivré (sms) pour userId=${user.id}`,
       );
       if (process.env.NODE_ENV !== "production") {
         this.logger.warn(`[dev] OTP reset password: ${code}`);

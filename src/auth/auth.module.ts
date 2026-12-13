@@ -9,7 +9,6 @@ import { AbonnementsModule } from "../abonnements/abonnements.module.js";
 import { WalletsModule } from "../wallets/wallets.module.js";
 import { PointsModule } from "../points/points.module.js";
 import { NotificationsModule } from "../notifications/notifications.module.js";
-import { MailModule } from "../mail/mail.module.js";
 import { SmsModule } from "../sms/sms.module.js";
 import { requireJwtSecret } from "../config/require-jwt-secret.js";
 
@@ -19,7 +18,6 @@ import { requireJwtSecret } from "../config/require-jwt-secret.js";
     AbonnementsModule,
     WalletsModule,
     PointsModule,
-    MailModule,
     SmsModule,
     forwardRef(() => NotificationsModule),
     PassportModule.register({ defaultStrategy: "jwt" }),
