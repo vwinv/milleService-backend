@@ -4,6 +4,7 @@ import {
   UnauthorizedException,
   BadRequestException,
   NotFoundException,
+  ServiceUnavailableException,
   Logger,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
@@ -762,6 +763,9 @@ export class AuthService {
       phones.some((phone) => this.phonesMatch(phone, telephoneNorm));
 
     if (!hasMatch || !user) {
+      this.logger.warn(
+        "Password reset: aucun compte avec cet e-mail et ce téléphone, SMS non envoyé.",
+      );
       return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
     }
 
@@ -798,9 +802,17 @@ export class AuthService {
       if (process.env.NODE_ENV !== "production") {
         this.logger.warn(`[dev] OTP reset password: ${code}`);
       }
+      // Le compte correspond : on dit que le SMS n'est pas parti, au lieu de faire croire à un envoi.
+      throw new ServiceUnavailableException(
+        "Le SMS n'a pas pu être envoyé. Réessayez dans un instant.",
+      );
     }
 
-    return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
+    this.logger.log(`Password reset OTP envoyé par SMS userId=${user.id}`);
+    return {
+      success: true,
+      message: "Un code a été envoyé par SMS.",
+    };
   }
 
   async confirmPasswordReset(dto: ForgotPasswordConfirmDto) {
