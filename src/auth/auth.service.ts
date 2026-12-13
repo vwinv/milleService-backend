@@ -475,6 +475,37 @@ export class AuthService {
     );
   }
 
+  /** Comptes dont le téléphone particulier ou prestataire correspond au numéro saisi. */
+  private async findUsersByPhone(norm: string) {
+    const [particuliers, prestataires] = await Promise.all([
+      this.prisma.$queryRaw<{ user_id: string; telephone: string | null }[]>`
+        SELECT user_id, telephone FROM particuliers
+        WHERE ${this.matchingStoredPhone(norm)}
+      `,
+      this.prisma.$queryRaw<{ user_id: string; telephone: string | null }[]>`
+        SELECT user_id, telephone FROM prestataires
+        WHERE ${this.matchingStoredPhone(norm)}
+      `,
+    ]);
+
+    const byUser = new Map<string, string>();
+    for (const row of [...particuliers, ...prestataires]) {
+      if (!row.user_id || byUser.has(row.user_id)) continue;
+      byUser.set(row.user_id, row.telephone?.trim() || "");
+    }
+    if (!byUser.size) return [];
+
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: [...byUser.keys()] } },
+      select: { id: true, email: true },
+    });
+    return users.map((u) => ({
+      userId: u.id,
+      email: u.email,
+      phone: byUser.get(u.id) || "",
+    }));
+  }
+
   private matchingStoredPhone(norm: string) {
     return Prisma.sql`(
       regexp_replace(COALESCE(telephone, ''), '[^0-9]', '', 'g') = ${norm}
@@ -740,38 +771,24 @@ export class AuthService {
   }
 
   async requestPasswordReset(dto: ForgotPasswordRequestDto) {
-    const email = dto.email.trim().toLowerCase();
     const telephoneNorm = this.normalizePhoneDigits(dto.telephone);
     if (telephoneNorm.length < 8) {
       // Même message générique pour ne pas énumérer les comptes.
       return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
     }
 
-    const user = await this.prisma.user.findUnique({
-      where: { email },
-      include: { particulier: true, prestataire: true },
-    });
-
-    const phones = user
-      ? [
-          this.normalizePhoneDigits(user.particulier?.telephone ?? undefined),
-          this.normalizePhoneDigits(user.prestataire?.telephone ?? undefined),
-        ].filter((x) => x.length > 0)
-      : [];
-    const hasMatch =
-      !!user &&
-      phones.some((phone) => this.phonesMatch(phone, telephoneNorm));
-
-    if (!hasMatch || !user) {
+    const matches = await this.findUsersByPhone(telephoneNorm);
+    if (!matches.length) {
       this.logger.warn(
-        "Password reset: aucun compte avec cet e-mail et ce téléphone, SMS non envoyé.",
+        "Password reset: aucun compte avec ce téléphone, SMS non envoyé.",
       );
       return { success: true, message: PASSWORD_RESET_GENERIC_MSG };
     }
 
+    const userIds = matches.map((m) => m.userId);
     // Invalide les challenges précédents non consommés.
     await this.prisma.passwordResetOtp.updateMany({
-      where: { userId: user.id, consumedAt: null },
+      where: { userId: { in: userIds }, consumedAt: null },
       data: { consumedAt: new Date() },
     });
 
@@ -779,25 +796,24 @@ export class AuthService {
     const codeHash = await bcrypt.hash(code, 10);
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-    await this.prisma.passwordResetOtp.create({
-      data: {
-        userId: user.id,
-        email,
+    await this.prisma.passwordResetOtp.createMany({
+      data: matches.map((m) => ({
+        userId: m.userId,
+        email: m.email,
         phoneNorm: telephoneNorm,
         codeHash,
         expiresAt,
-      },
+      })),
     });
 
     const smsText = `Mille Services : votre code de réinitialisation est ${code}. Valable 10 minutes.`;
-    const phoneForSms =
-      user.particulier?.telephone || user.prestataire?.telephone || dto.telephone;
+    const phoneForSms = matches[0].phone || dto.telephone;
     // Code envoyé uniquement par SMS, côté serveur.
     const smsOk = await this.sms.send(phoneForSms, smsText).catch(() => false);
 
     if (!smsOk) {
       this.logger.warn(
-        `Password reset OTP non délivré (sms) pour userId=${user.id}`,
+        `Password reset OTP non délivré (sms) pour ${userIds.length} compte(s)`,
       );
       if (process.env.NODE_ENV !== "production") {
         this.logger.warn(`[dev] OTP reset password: ${code}`);
@@ -808,7 +824,9 @@ export class AuthService {
       );
     }
 
-    this.logger.log(`Password reset OTP envoyé par SMS userId=${user.id}`);
+    this.logger.log(
+      `Password reset OTP envoyé par SMS pour ${userIds.length} compte(s)`,
+    );
     return {
       success: true,
       message: "Un code a été envoyé par SMS.",
@@ -816,7 +834,6 @@ export class AuthService {
   }
 
   async confirmPasswordReset(dto: ForgotPasswordConfirmDto) {
-    const email = dto.email.trim().toLowerCase();
     const telephoneNorm = this.normalizePhoneDigits(dto.telephone);
     const code = String(dto.code || "").trim();
     const newPassword = String(dto.newPassword || "").trim();
@@ -827,7 +844,6 @@ export class AuthService {
 
     const challenge = await this.prisma.passwordResetOtp.findFirst({
       where: {
-        email,
         phoneNorm: telephoneNorm,
         consumedAt: null,
         expiresAt: { gt: new Date() },
@@ -857,17 +873,17 @@ export class AuthService {
     }
 
     const passwordHash = await bcrypt.hash(newPassword, 10);
+    const matches = await this.findUsersByPhone(telephoneNorm);
+    const userIds = matches.length
+      ? matches.map((m) => m.userId)
+      : [challenge.userId];
     await this.prisma.$transaction([
-      this.prisma.user.update({
-        where: { id: challenge.userId },
+      this.prisma.user.updateMany({
+        where: { id: { in: userIds } },
         data: { passwordHash },
       }),
-      this.prisma.passwordResetOtp.update({
-        where: { id: challenge.id },
-        data: { consumedAt: new Date() },
-      }),
       this.prisma.passwordResetOtp.updateMany({
-        where: { userId: challenge.userId, consumedAt: null },
+        where: { phoneNorm: telephoneNorm, consumedAt: null },
         data: { consumedAt: new Date() },
       }),
     ]);

@@ -1,8 +1,10 @@
-import { IsEmail, IsString, MinLength } from "class-validator";
+import { IsOptional, IsString, MinLength } from "class-validator";
 
 export class ForgotPasswordRequestDto {
-  @IsEmail({}, { message: "L'email est invalide" })
-  email: string;
+  /** Conservé pour les anciennes apps ; la recherche se fait par téléphone. */
+  @IsOptional()
+  @IsString()
+  email?: string;
 
   @IsString()
   @MinLength(6, { message: "Le numéro de téléphone est invalide" })

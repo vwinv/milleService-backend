@@ -40,7 +40,7 @@ export class AuthController {
     return this.authService.refresh(dto.refresh_token);
   }
 
-  /** Étape 1 : envoi OTP (SMS + e-mail si disponibles). */
+  /** Étape 1 : recherche par téléphone, puis envoi du code par SMS. */
   @Post("forgot-password/request")
   requestPasswordReset(@Body() dto: ForgotPasswordRequestDto) {
     return this.authService.requestPasswordReset(dto);

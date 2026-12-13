@@ -1,8 +1,10 @@
-import { IsEmail, IsString, Length, MinLength } from "class-validator";
+import { IsOptional, IsString, Length, MinLength } from "class-validator";
 
 export class ForgotPasswordConfirmDto {
-  @IsEmail({}, { message: "L'email est invalide" })
-  email: string;
+  /** Conservé pour les anciennes apps ; la confirmation se fait par téléphone. */
+  @IsOptional()
+  @IsString()
+  email?: string;
 
   @IsString()
   @MinLength(6, { message: "Le numéro de téléphone est invalide" })
