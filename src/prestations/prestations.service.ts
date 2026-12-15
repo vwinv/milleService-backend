@@ -46,6 +46,7 @@ export class PrestationsService {
     private readonly notifications: NotificationsService,
     private readonly retention: RetentionNotificationsService,
     private readonly wallets: WalletsService,
+    @Inject(forwardRef(() => SamirPayService))
     private readonly samirpay: SamirPayService,
     private readonly stripe: StripeService,
     @Inject(forwardRef(() => AbonnementsService))

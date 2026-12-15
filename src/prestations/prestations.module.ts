@@ -22,7 +22,7 @@ import { PrestationsPaydunyaWebhookController } from "./prestations-paydunya-web
     PrismaModule,
     NotificationsModule,
     WalletsModule,
-    SamirPayModule,
+    forwardRef(() => SamirPayModule),
     StripeModule,
     forwardRef(() => AbonnementsModule),
     SmsModule,

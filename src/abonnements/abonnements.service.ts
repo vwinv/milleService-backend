@@ -31,6 +31,7 @@ export class AbonnementsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly wallets: WalletsService,
+    @Inject(forwardRef(() => SamirPayService))
     private readonly samirpay: SamirPayService,
     @Inject(forwardRef(() => TouchpayService))
     private readonly touchpay: TouchpayService,

@@ -11,7 +11,7 @@ import { TouchpayModule } from "../touchpay/touchpay.module.js";
   imports: [
     PrismaModule,
     WalletsModule,
-    SamirPayModule,
+    forwardRef(() => SamirPayModule),
     forwardRef(() => TouchpayModule),
     PaydunyaModule,
   ],

@@ -7,9 +7,6 @@ import {
 import { ModuleRef } from "@nestjs/core";
 import { Prisma } from "../../generated/prisma/client.js";
 import { PrismaService } from "../prisma/prisma.service.js";
-import { PrestationsService } from "../prestations/prestations.service.js";
-import { AbonnementsService } from "../abonnements/abonnements.service.js";
-import { EntreprisesBillingService } from "../entreprises/entreprises-billing.service.js";
 
 export type SamirCallbackPayload = {
   orderId?: string;
@@ -182,16 +179,23 @@ export class SamirPayService {
     private readonly moduleRef: ModuleRef,
   ) {}
 
-  // Résolution paresseuse : évite le cycle SamirPay ↔ Prestations/Abonnements/Entreprises.
-  private get prestations(): PrestationsService {
+  // Résolution paresseuse + require dynamique : évite le cycle ESM
+  // SamirPay ↔ Prestations/Abonnements/Entreprises (token undefined au boot).
+  private get prestations() {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { PrestationsService } = require("../prestations/prestations.service.js") as typeof import("../prestations/prestations.service.js");
     return this.moduleRef.get(PrestationsService, { strict: false });
   }
 
-  private get abonnements(): AbonnementsService {
+  private get abonnements() {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { AbonnementsService } = require("../abonnements/abonnements.service.js") as typeof import("../abonnements/abonnements.service.js");
     return this.moduleRef.get(AbonnementsService, { strict: false });
   }
 
-  private get billing(): EntreprisesBillingService {
+  private get billing() {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { EntreprisesBillingService } = require("../entreprises/entreprises-billing.service.js") as typeof import("../entreprises/entreprises-billing.service.js");
     return this.moduleRef.get(EntreprisesBillingService, { strict: false });
   }
 
