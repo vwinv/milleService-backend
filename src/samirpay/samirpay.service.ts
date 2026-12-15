@@ -1,10 +1,23 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   ServiceUnavailableException,
 } from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
 import { Prisma } from "../../generated/prisma/client.js";
 import { PrismaService } from "../prisma/prisma.service.js";
+import { PrestationsService } from "../prestations/prestations.service.js";
+import { AbonnementsService } from "../abonnements/abonnements.service.js";
+import { EntreprisesBillingService } from "../entreprises/entreprises-billing.service.js";
+
+export type SamirCallbackPayload = {
+  orderId?: string;
+  transactionId?: string;
+  status?: string;
+  amountFcfa?: number;
+  message?: string;
+};
 
 export type SamirPaymentState = "paid" | "pending" | "failed";
 
@@ -164,7 +177,23 @@ function classify(collected: Collected, httpOk: boolean): SamirPaymentState {
 export class SamirPayService {
   private readonly logger = new Logger(SamirPayService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly moduleRef: ModuleRef,
+  ) {}
+
+  // Résolution paresseuse : évite le cycle SamirPay ↔ Prestations/Abonnements/Entreprises.
+  private get prestations(): PrestationsService {
+    return this.moduleRef.get(PrestationsService, { strict: false });
+  }
+
+  private get abonnements(): AbonnementsService {
+    return this.moduleRef.get(AbonnementsService, { strict: false });
+  }
+
+  private get billing(): EntreprisesBillingService {
+    return this.moduleRef.get(EntreprisesBillingService, { strict: false });
+  }
 
   isConfigured(): boolean {
     return Boolean(this.apiKey() && this.secretKey());
@@ -191,6 +220,69 @@ export class SamirPayService {
         "Paiement SamirPay non configuré sur le serveur",
       );
     }
+  }
+
+  publicApiBase(): string {
+    const raw =
+      process.env.SAMIRPAY_PUBLIC_API_URL?.trim() ||
+      process.env.PUBLIC_API_URL?.trim() ||
+      "";
+    if (!raw) {
+      throw new ServiceUnavailableException(
+        "PUBLIC_API_URL requis pour les redirections / callbacks SamirPay",
+      );
+    }
+    return raw.replace(/\/$/, "").replace(/^localhost/, "http://localhost");
+  }
+
+  /** Callback serveur (IPN) — à déclarer chez SamirPay. */
+  callbackUrl(): string {
+    const override = process.env.SAMIRPAY_CALLBACK_URL?.trim();
+    if (override) return override;
+    const secret = process.env.SAMIRPAY_CALLBACK_SECRET?.trim();
+    const base = `${this.publicApiBase()}/webhooks/samirpay`;
+    return secret ? `${base}/${encodeURIComponent(secret)}` : base;
+  }
+
+  /** Redirection navigateur après paiement réussi. */
+  successRedirectUrl(orderId?: string): string {
+    const override = process.env.SAMIRPAY_SUCCESS_URL?.trim();
+    if (override) {
+      if (!orderId) return override;
+      const sep = override.includes("?") ? "&" : "?";
+      return `${override}${sep}order=${encodeURIComponent(orderId)}`;
+    }
+    const q = orderId ? `?order=${encodeURIComponent(orderId)}` : "";
+    return `${this.publicApiBase()}/samirpay/result/success${q}`;
+  }
+
+  /** Redirection navigateur après paiement échoué / annulé. */
+  failedRedirectUrl(orderId?: string): string {
+    const override = process.env.SAMIRPAY_FAILED_URL?.trim();
+    if (override) {
+      if (!orderId) return override;
+      const sep = override.includes("?") ? "&" : "?";
+      return `${override}${sep}order=${encodeURIComponent(orderId)}`;
+    }
+    const q = orderId ? `?order=${encodeURIComponent(orderId)}` : "";
+    return `${this.publicApiBase()}/samirpay/result/failed${q}`;
+  }
+
+  renderResultHtml(ok: boolean, orderId: string): string {
+    const title = ok ? "Paiement en cours de confirmation" : "Paiement échoué";
+    const body = ok
+      ? "Vous pouvez revenir dans l’application. La confirmation arrive sous peu."
+      : "Le paiement n’a pas abouti. Réessayez depuis l’application.";
+    const ref = String(orderId || "").replace(/[<>&"'`]/g, "");
+    return `<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${title}</title>
+<style>body{font-family:system-ui;background:#F5F6FB;color:#020B51;padding:32px;text-align:center}</style>
+</head><body>
+<h1>${title}</h1>
+<p>${body}</p>
+<p style="color:#8B8EA3;font-size:13px">Réf. ${ref}</p>
+</body></html>`;
   }
 
   private headers(): Record<string, string> {
@@ -235,7 +327,8 @@ export class SamirPayService {
 
   /**
    * Encaissement. POST /samirpays/api/tiers/initPayment
-   * Corps documenté : `{ amount, orderId }`.
+   * Corps documenté : `{ amount, orderId }` — on ajoute aussi callback + redirections
+   * (champs optionnels souvent acceptés / ignorés côté SamirPay).
    */
   async initPayment(params: {
     amountFcfa: number;
@@ -249,13 +342,38 @@ export class SamirPayService {
     if (!orderId) {
       throw new ServiceUnavailableException("orderId SamirPay manquant");
     }
+    const body: Record<string, unknown> = {
+      amount: String(amount),
+      orderId,
+    };
+    try {
+      const callbackUrl = this.callbackUrl();
+      const successUrl = this.successRedirectUrl(orderId);
+      const failedUrl = this.failedRedirectUrl(orderId);
+      // Alias courants pour callback serveur + redirections navigateur
+      Object.assign(body, {
+        callbackUrl,
+        webhookUrl: callbackUrl,
+        notifyUrl: callbackUrl,
+        successUrl,
+        urlSuccess: successUrl,
+        returnUrl: successUrl,
+        failedUrl,
+        urlFailed: failedUrl,
+        cancelUrl: failedUrl,
+      });
+    } catch (e) {
+      this.logger.warn(
+        `SamirPay initPayment sans URLs callback/redirect: ${String(e)}`,
+      );
+    }
     this.logger.log(
       `SamirPay initPayment → amount=${String(amount)} orderId=${orderId.slice(0, 24)}`,
     );
     const res = await this.request(
       "POST",
       "/samirpays/api/tiers/initPayment",
-      { amount: String(amount), orderId },
+      body,
     );
     const collected = parseBody(res.parsed);
     const state = classify(collected, res.httpOk);
@@ -372,6 +490,16 @@ export class SamirPayService {
     meta: Record<string, unknown>;
   }) {
     const transactionId = input.transactionId?.trim() || null;
+    let callbackUrl = "";
+    let successUrl = "";
+    let failedUrl = "";
+    try {
+      callbackUrl = this.callbackUrl();
+      successUrl = this.successRedirectUrl(input.orderId);
+      failedUrl = this.failedRedirectUrl(input.orderId);
+    } catch {
+      // PUBLIC_API_URL manquant : l’intent est quand même enregistré.
+    }
     return this.prisma.samirPaymentIntent.create({
       data: {
         orderId: input.orderId,
@@ -379,7 +507,14 @@ export class SamirPayService {
         kind: input.kind,
         amountFcfa: input.amountFcfa,
         checkoutUrl: input.checkoutUrl ?? null,
-        meta: input.meta as Prisma.InputJsonValue,
+        meta: {
+          ...input.meta,
+          provider: input.meta.provider ?? "samirpay",
+          status: input.meta.status ?? "pending",
+          callbackUrl: callbackUrl || undefined,
+          successUrl: successUrl || undefined,
+          failedUrl: failedUrl || undefined,
+        } as Prisma.InputJsonValue,
       },
     });
   }
@@ -390,5 +525,190 @@ export class SamirPayService {
     return this.prisma.samirPaymentIntent.findFirst({
       where: { OR: [{ orderId: t }, { transactionId: t }] },
     });
+  }
+
+  parseCallback(
+    query: Record<string, unknown>,
+    body: unknown,
+  ): SamirCallbackPayload {
+    const fromBody =
+      body && typeof body === "object" && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const src = { ...fromBody, ...query };
+    const collected = parseBody(src);
+    const orderId =
+      strVal(src.orderId) ||
+      strVal(src.order_id) ||
+      strVal(src.commandNumber) ||
+      strVal(src.reference) ||
+      collected.ids[0] ||
+      "";
+    const transactionId =
+      strVal(src.transactionId) ||
+      strVal(src.transaction_id) ||
+      strVal(src.paymentId) ||
+      strVal(src.payment_id) ||
+      collected.ids.find((id) => id !== orderId) ||
+      "";
+    const status =
+      strVal(src.status) ||
+      strVal(src.state) ||
+      strVal(src.statut) ||
+      collected.statuses[0] ||
+      "";
+    return {
+      orderId: orderId || undefined,
+      transactionId: transactionId || undefined,
+      status: status || undefined,
+      amountFcfa: asAmount(src.amount) ?? asAmount(src.paidAmount) ?? collected.amounts[0],
+      message: collected.messages[0],
+    };
+  }
+
+  async handleCallback(payload: SamirCallbackPayload) {
+    const orderKey = (payload.orderId || payload.transactionId || "").trim();
+    if (!orderKey) {
+      throw new BadRequestException("orderId manquant");
+    }
+    const intent = await this.findIntent(orderKey);
+    if (!intent) {
+      this.logger.warn(`SamirPay callback order inconnu: ${orderKey}`);
+      throw new BadRequestException("commande inconnue");
+    }
+
+    const meta =
+      intent.meta && typeof intent.meta === "object" && !Array.isArray(intent.meta)
+        ? { ...(intent.meta as Record<string, unknown>) }
+        : {};
+
+    if (meta.status === "paid" || meta.settledAt) {
+      return { ok: true, already: true, orderId: intent.orderId };
+    }
+
+    const statusId = intent.transactionId || intent.orderId;
+    const remote = await this.getPaymentStatus(statusId);
+    const payloadState = payload.status
+      ? classify(
+          {
+            urls: [],
+            ids: [],
+            statuses: [payload.status.toLowerCase()],
+            messages: [],
+            amounts: [],
+          },
+          true,
+        )
+      : null;
+
+    let state: SamirPaymentState = remote.state;
+    if (state === "pending" && payloadState === "paid") state = "paid";
+    if (state === "pending" && payloadState === "failed") state = "failed";
+
+    if (state === "failed") {
+      meta.status = "failed";
+      meta.samirState = remote.state;
+      meta.lastCallbackAt = new Date().toISOString();
+      await this.prisma.samirPaymentIntent.update({
+        where: { id: intent.id },
+        data: {
+          meta: meta as Prisma.InputJsonValue,
+          transactionId: payload.transactionId || intent.transactionId,
+        },
+      });
+      return { ok: false, orderId: intent.orderId, status: state };
+    }
+
+    if (state !== "paid") {
+      meta.samirState = remote.state;
+      meta.lastCallbackAt = new Date().toISOString();
+      await this.prisma.samirPaymentIntent.update({
+        where: { id: intent.id },
+        data: { meta: meta as Prisma.InputJsonValue },
+      });
+      return { ok: true, pending: true, orderId: intent.orderId, status: state };
+    }
+
+    const paidAmount = remote.amountFcfa ?? payload.amountFcfa ?? intent.amountFcfa;
+    if (Math.abs(Number(paidAmount) - intent.amountFcfa) > 1) {
+      this.logger.warn(
+        `SamirPay amount mismatch order=${intent.orderId} paid=${paidAmount} expected=${intent.amountFcfa}`,
+      );
+      throw new BadRequestException("montant incohérent");
+    }
+
+    meta.status = "paid";
+    meta.samirState = "paid";
+    meta.paidAt = new Date().toISOString();
+    meta.lastCallbackAt = new Date().toISOString();
+
+    await this.prisma.samirPaymentIntent.update({
+      where: { id: intent.id },
+      data: {
+        meta: meta as Prisma.InputJsonValue,
+        transactionId:
+          payload.transactionId || remote.transactionId || intent.transactionId,
+      },
+    });
+
+    if (intent.kind === "prestation") {
+      const particulierUserId =
+        strVal(meta.particulierUserId) ||
+        (await this.resolveParticulierUserId(strVal(meta.particulierId)));
+      if (particulierUserId && strVal(meta.prestationId)) {
+        const catalog = Number(meta.catalogGrossFcfa ?? intent.amountFcfa);
+        await this.prestations.settlePrestationFromSamirpay(
+          particulierUserId,
+          strVal(meta.prestationId),
+          Number.isFinite(catalog) && catalog > 0 ? catalog : intent.amountFcfa,
+          intent.orderId,
+        );
+      } else {
+        this.logger.warn(`SamirPay prestation meta incomplete order=${intent.orderId}`);
+      }
+    } else if (intent.kind === "abonnement") {
+      const offreId = strVal(meta.offreId);
+      const prestataireId = strVal(meta.prestataireId);
+      const userId = strVal(meta.userId);
+      if (offreId && prestataireId && userId) {
+        await this.abonnements.finalizeFromTouchpay({
+          offreId,
+          prestataireId,
+          userId,
+          paidAmount: intent.amountFcfa,
+          invoiceToken: intent.orderId,
+        });
+      }
+    } else if (intent.kind === "facture_entreprise") {
+      const entrepriseId = strVal(meta.entrepriseId);
+      const factureRef = strVal(meta.factureRef ?? meta.factureId);
+      if (entrepriseId && factureRef) {
+        await this.billing.markFacturePaid(
+          entrepriseId,
+          factureRef,
+          intent.amountFcfa,
+          {
+            method: `${strVal(meta.method) || "SamirPay"} (SamirPay)`,
+            reference: intent.orderId,
+          },
+        );
+        meta.settledAt = new Date().toISOString();
+        await this.prisma.samirPaymentIntent.update({
+          where: { id: intent.id },
+          data: { meta: meta as Prisma.InputJsonValue },
+        });
+      }
+    }
+
+    return { ok: true, orderId: intent.orderId };
+  }
+
+  private async resolveParticulierUserId(particulierId: string) {
+    if (!particulierId) return "";
+    const row = await this.prisma.particulier.findUnique({
+      where: { id: particulierId },
+      select: { userId: true },
+    });
+    return row?.userId ?? "";
   }
 }

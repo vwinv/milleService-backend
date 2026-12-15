@@ -985,6 +985,29 @@ export class PrestationsService {
     );
   }
 
+  async settlePrestationFromSamirpay(
+    particulierUserId: string,
+    prestationId: string,
+    catalogGrossFcfa: number,
+    orderId: string,
+  ) {
+    const prestation = await this.prisma.prestation.findFirst({
+      where: { id: prestationId, particulier: { userId: particulierUserId } },
+      select: { id: true, statut: true },
+    });
+    if (!prestation) return;
+    if (prestation.statut === StatutPrestation.PAYEE) return;
+    await this.settlePrestationAsPaidInternal(
+      particulierUserId,
+      prestation.id,
+      catalogGrossFcfa,
+      "samirpay",
+    );
+    this.logger.log(
+      `Prestation ${prestationId} soldée via SamirPay order=${orderId}`,
+    );
+  }
+
   /**
    * Pour TouchPay / SamirPay, aucun opérateur n’est demandé : on renvoie le lien créé à l’init (PayDunya : SoftPay direct).
    * L’écran mobile ouvre cette URL (Wave, Orange Money ou Free se choisissent sur la page du prestataire).
